@@ -5,3 +5,6 @@ edition = "2024"
 rust-version = "1.85"
 
 [dependencies]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }

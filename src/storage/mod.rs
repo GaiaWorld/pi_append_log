@@ -1,7 +1,8 @@
 //! 与存储介质无关的追加日志接口和共享公共类型。
 
 use std::io;
-use std::path::{Path, PathBuf};
+
+use crate::format::BlockDecoder;
 
 /// 控制单次追加操作的选项。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,30 +64,41 @@ pub struct BlockVisitContext {
     pub next_block_in_new_structure: bool,
 }
 
-/// 文件追加日志的命名与发现策略。
+/// 追加日志物理结构的命名与发现策略。
 ///
-/// 此 trait 只负责文件编号与活动文件、归档文件路径之间的映射，以及从目录项解析文件
-/// 编号。它不负责创建文件、写入数据、轮转或决定归档时机，因此不同业务可以复用同一
-/// 文件追加实现，同时提供各自的命名规则。
-pub trait FileLayout: Send + Sync {
-    /// 文件实现使用的逻辑文件编号类型。
-    type FileId: Clone + Ord + Send + Sync + 'static;
+/// 此 trait 只负责结构身份与活动、已封闭、归档资源名称之间的映射，以及从资源名称
+/// 解析结构身份。它不负责列举资源、创建资源、写入数据、轮转或决定归档时机，因此
+/// 文件、网络和对象存储后端都可以使用同一抽象并提供各自的名称类型与命名规则。
+pub trait Layout: Send + Sync {
+    /// 后端用于区分物理结构的稳定身份类型。
+    type StructureId: Clone + Ord + Send + Sync + 'static;
 
-    /// 返回指定编号的活动文件路径。
-    fn active_path(&self, file_id: &Self::FileId) -> PathBuf;
+    /// 后端资源名称类型，例如文件路径、对象键或远端流名称。
+    type Name: Clone + Send + Sync + 'static;
 
-    /// 返回指定编号的归档文件路径。
-    fn archive_path(&self, file_id: &Self::FileId) -> PathBuf;
+    /// 返回指定身份的活动结构资源名称。
+    fn active_name(&self, structure_id: &Self::StructureId) -> Self::Name;
 
-    /// 尝试从活动文件路径解析逻辑文件编号。
+    /// 返回指定身份的已封闭但尚未归档结构资源名称。
+    fn closed_name(&self, structure_id: &Self::StructureId) -> Self::Name;
+
+    /// 返回指定身份的归档结构资源名称。
+    fn archive_name(&self, structure_id: &Self::StructureId) -> Self::Name;
+
+    /// 尝试从活动结构资源名称解析稳定身份。
     ///
-    /// 路径不属于当前布局，或文件名格式不合法时返回 None。
-    fn parse_active_path(&self, path: &Path) -> Option<Self::FileId>;
+    /// 名称不属于当前布局，或名称格式不合法时返回 None。
+    fn parse_active_name(&self, name: &Self::Name) -> Option<Self::StructureId>;
 
-    /// 尝试从归档文件路径解析逻辑文件编号。
+    /// 尝试从已封闭结构资源名称解析稳定身份。
     ///
-    /// 路径不属于当前布局，或文件名格式不合法时返回 None。
-    fn parse_archive_path(&self, path: &Path) -> Option<Self::FileId>;
+    /// 名称不属于当前布局，或名称格式不合法时返回 None。
+    fn parse_closed_name(&self, name: &Self::Name) -> Option<Self::StructureId>;
+
+    /// 尝试从归档结构资源名称解析稳定身份。
+    ///
+    /// 名称不属于当前布局，或名称格式不合法时返回 None。
+    fn parse_archive_name(&self, name: &Self::Name) -> Option<Self::StructureId>;
 }
 
 /// 已完成初始化的只追加数据块日志。
@@ -115,9 +127,11 @@ pub trait AppendLog: Send + Sync {
 
     /// 结束当前活动物理追加目标，并创建或选择新的活动目标。
     ///
-    /// 返回的 `Closed` 句柄精确指向刚刚封闭的结构。此操作不归档该结构；归档是独立
-    /// 的显式步骤。返回错误时，调用方不能假定轮转一定已完成或一定未发生。
-    async fn rotate(&self) -> io::Result<Self::Closed>;
+    /// 当前活动结构非空时，返回的 `Some(Closed)` 句柄精确指向刚刚封闭的结构。
+    /// 当前活动结构为空时，返回 `Ok(None)`，并保持当前空活动结构，避免产生空结构链。
+    /// 此操作不归档已封闭结构；归档是独立的显式步骤。返回错误时，调用方不能假定轮转
+    /// 一定已完成或一定未发生。
+    async fn rotate(&self) -> io::Result<Option<Self::Closed>>;
 
     /// 归档指定的已封闭物理结构。
     ///
@@ -125,6 +139,20 @@ pub trait AppendLog: Send + Sync {
     /// 决定，例如多个日志都完成索引落地、B+ 树根快照发布或 LSM manifest 提交之后。
     /// 返回错误时，调用方不能假定归档是否完成。
     async fn archive(&self, closed: Self::Closed) -> io::Result<()>;
+}
+
+/// 一次性 Builder 成功恢复后的结果。
+pub struct BuildResult<S>
+where
+    S: AppendLog,
+{
+    /// 已完成恢复并可继续追加的存储实例。
+    pub storage: S,
+
+    /// 重启时发现的已封闭但尚未归档的结构句柄。
+    ///
+    /// 上层根据自身 checkpoint、快照或 manifest 状态决定何时逐个调用 archive。
+    pub recovered_closed: Vec<S::Closed>,
 }
 
 /// 恢复历史并返回已初始化追加日志的一次性 Builder。
@@ -135,11 +163,21 @@ pub trait AppendLogBuilder: Send {
     /// 此 Builder 初始化后产生的追加日志存储类型。
     type Storage: AppendLog;
 
-    /// 按照 `order` 读取已提交历史、调用 `visitor`，并完成存储初始化。
+    /// 使用 `decoder` 按照 `order` 读取已提交历史、调用 `visitor`，并完成存储初始化。
     ///
-    /// Visitor 返回 `Ok(true)` 时停止继续交付历史，但不会取消剩余初始化；Visitor 或
-    /// 存储返回错误时中止 build。成功返回的 storage 不暴露任何历史读取接口。
-    async fn build<V>(self, order: ReadOrder, visitor: &mut V) -> io::Result<Self::Storage>
+    /// Builder 必须使用严格 decoder 校验所有被访问的完整 block。未归档已封闭结构参与
+    /// 恢复；归档结构不参与正常恢复。活动结构仅在文件尾部存在连续半写或垃圾字节时，
+    /// 才可以由 Builder 截断到最后一个完整、连续且校验通过的 block 边界。中间损坏或
+    /// 已封闭结构的任何损坏都必须返回错误。截断及必要持久化完成后才能返回 storage。
+    /// Visitor 返回 `Ok(true)` 时停止继续交付历史，但不会取消剩余初始化。成功结果包含
+    /// storage 和重启时恢复的已封闭结构句柄。
+    async fn build<D, V>(
+        self,
+        decoder: &D,
+        order: ReadOrder,
+        visitor: &mut V,
+    ) -> io::Result<BuildResult<Self::Storage>>
     where
+        D: BlockDecoder<Block = <Self::Storage as AppendLog>::Block> + Send + Sync,
         V: AppendLogVisitor<<Self::Storage as AppendLog>::Block> + Send;
 }

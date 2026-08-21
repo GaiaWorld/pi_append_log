@@ -1,6 +1,6 @@
 # pi_append_log 追加日志技术设计提案
 
-> **状态说明：**本文是技术提案，不是当前已经实现的能力。当前 crate 仅提供公共 trait 和类型；格式编解码器、文件存储、网络存储、对象存储均未实现。默认 V1 格式的数值 Magic 和 CRC32 参数仍待冻结。
+> **状态说明：**当前 crate 已冻结公共 trait、默认 V1 格式常量及编解码接口；默认 V1 codec、文件存储、网络存储和对象存储均未实现。
 
 ## 1. 目标与非目标
 
@@ -14,7 +14,7 @@
 
 ### 非目标
 
-- 当前阶段不实现任何格式 codec 或默认格式常量。
+- 当前阶段不实现默认 V1 codec 的行为或任何具体存储后端。
 - 当前阶段不实现文件、网络、对象存储或其他具体后端。
 - 不提供运行期读取、随机读取、查询、删除或原地更新。
 - 不规定具体轮转阈值、归档介质、并发调度器或运行时。
@@ -23,7 +23,7 @@
 
 ## 2. Trait 与公共类型决策
 
-公共 API 集中在 `src/storage/mod.rs`，由 crate 根重新导出。领域名称固定为 `AppendLog`、`AppendLogBuilder`、`AppendLogVisitor` 和 `FileLayout`；`Closed` 是 `AppendLog` 的关联类型。不使用 WAL、Journal 或 BlockStorage，以免把通用抽象绑定到某种用途或介质。
+公共 API 分为 `src/storage/mod.rs` 与 `src/format/mod.rs`，由 crate 根重新导出。领域名称固定为 `AppendLog`、`AppendLogBuilder`、`AppendLogVisitor`、`Layout`、`BlockEncoder` 和 `BlockDecoder`；`Closed` 是 `AppendLog` 的关联类型。不使用 WAL、Journal 或 BlockStorage，以免把通用抽象绑定到某种用途或介质。
 
 `AppendLog: Send + Sync`。关联类型 `Block` 满足 `AsRef<[u8]> + Clone + Send + Sync + 'static`：`AsRef<[u8]>` 提供稳定字节视图；`Clone` 允许具体实现按自身缓冲或异步边界策略持有值，但接口不强制克隆；线程和生命周期约束允许 block 安全跨任务或后端边界。
 
@@ -31,9 +31,9 @@
 
 `AppendLog::Closed` 是具体实现定义的已封闭结构句柄。上层只保存并回传该句柄，不依赖文件名、路径、对象 key 或其他物理表示。这样可以把轮转时机与归档时机解耦，也能在多个 AppendLog 实例之间保存对应的待归档结构。
 
-`FileLayout` 只负责文件编号与活动文件、归档文件路径之间的映射，以及从目录项发现文件编号。它不负责写入、轮转或决定归档时机，因此同一个文件追加实现可以通过不同布局策略服务数据库 WAL、B+ 树日志和 LSM 日志。
+`Layout` 只负责稳定结构身份与活动、已封闭、归档资源名称之间的映射，以及从资源名称解析结构身份。它不负责资源列举、写入、轮转或决定归档时机，因此文件、网络和对象存储后端都可以使用同一抽象；文件后端可以使用路径作为 Name，对象存储可以使用对象键，网络后端可以使用远端流名称。
 
-`AppendOptions` 只有公共字段 `durable: bool`，默认值为 `true`。`ReadOrder` 使用 `Forward` 和 `Backward`，分别表示从旧到新和从新到旧访问已提交历史。
+`AppendOptions` 只有公共字段 `durable: bool`，默认值为 `true`。`ReadOrder` 使用 `Forward` 和 `Backward`，分别表示从旧到新和从新到旧访问已提交历史。`BuildResult` 只返回恢复完成的 storage 与重启发现的未归档 Closed，不返回 BlockSeq。
 
 ## 3. 静态泛型分发与不使用 BoxFuture
 
@@ -43,7 +43,7 @@ Traits 使用 Rust 原生 `async fn`。Builder 的 visitor 以泛型 `V` 静态�
 
 ## 4. Builder 一次性恢复
 
-`AppendLogBuilder::build(self, order, visitor)` 消耗 Builder。历史扫描、损坏识别、有效尾部定位、必要修复、序号恢复以及活动物理结构初始化必须在 build 阶段完成。成功后只返回运行期 `AppendLog`，后者不提供 read，避免恢复读取与并发写入交错，并使“可写”成为初始化完成后的明确状态。
+`AppendLogBuilder::build(self, decoder, order, visitor)` 消耗 Builder。历史扫描、损坏识别、有效尾部定位、必要修复以及活动物理结构初始化必须在 build 阶段完成。成功后返回 `BuildResult { storage, recovered_closed }`；运行期 `AppendLog` 不提供 read，避免恢复读取与并发写入交错，并使“可写”成为初始化完成后的明确状态。未归档已封闭结构参与恢复，归档结构不参与正常恢复。
 
 `ReadOrder::Forward` 从最旧到最新访问；`Backward` 从最新到最旧访问。访问顺序只影响 visitor 的观察顺序，不减少 Builder 完成初始化所需的工作。Visitor 通过 `BlockVisitContext` 获得当前数据块之后的物理结构边界信息。
 
@@ -64,6 +64,8 @@ Visitor 返回值含义如下：
 
 即使 visitor 提前停止，实现也必须通过独立的尾部扫描、元数据或后端索引完成恢复，不能把“visitor 是否消费全部历史”等同于“初始化是否完成”。`BlockVisitContext` 只描述访问序列中的物理结构边界，不改变 `Ok(true)` 作为停止读取请求的语义。
 
+BlockSeq 由具体 Visitor 或上层写入协调器维护，不进入 BuildResult。需要恢复下一序号的调用方应使用一个持续返回 `Ok(false)` 的 Visitor，严格解码完整 envelope 后统计最大 BlockSeq。有效 block 在成功追加顺序上必须严格递增，但允许空洞；AppendLog 只追加完整字节块，不分配或解释序号。
+
 ## 6. append、rotate 与 archive 契约
 
 ### append
@@ -76,7 +78,13 @@ Visitor 返回值含义如下：
 
 ### rotate
 
-`rotate` 显式结束当前活动物理结构，并创建或选择新的活动结构，返回精确指向刚刚封闭结构的 `AppendLog::Closed` 句柄。成功后，后续 append 指向新结构。rotate 不隐式归档旧结构；失败时轮转是否已经发生可能不确定，后续 build 必须能恢复一致状态。
+`rotate` 显式结束当前非空活动物理结构，并创建或选择新的活动结构，返回精确指向刚刚封闭结构的 `Some(AppendLog::Closed)`。当前活动结构为空时返回 `Ok(None)` 并保持该空活动结构，避免产生无意义的空结构链。成功后，后续 append 指向活动结构。rotate 不隐式归档旧结构；失败时轮转是否已经发生可能不确定，后续 build 必须能恢复一致状态。
+
+### active 尾部恢复与截断
+
+具体后端 Builder 在 `build()` 的独占初始化阶段负责恢复 active。Builder 必须先正向严格验证从文件头到候选边界的连续 block 序列；仅当无效数据是 active 物理尾部连续的半写或垃圾字节时，才可截断到最后一个完整、连续且 CRC 校验通过的 block 结束偏移。截断和必要元数据持久化必须在返回可写 storage 前完成。
+
+active 只有半写首块时截断到零；active 中间损坏、已封闭结构的半写、CRC 错误或结构错误都必须使 build 失败，不能静默修复。archive 结构不参与普通恢复。BlockDecoder 只做解析和校验，AppendLogVisitor 只消费完整 envelope，两者都不修改后端资源。
 
 ### archive
 
@@ -102,30 +110,32 @@ B+ 树可以使用同一个文件实现保存空块、根块快照和更新日�
 
 LSM 日志通常要等 memtable 刷成 SSTable 并成功提交 manifest 后才能归档。flush 成功本身不等于可以归档；manifest 发布成功后，旧日志才不再是恢复所必需。文件实现只负责执行 `archive(closed)`，不把 LSM 的 manifest 状态硬编码进存储层。
 
-## 8. FileLayout 文件命名策略
+## 8. Layout 资源命名策略
 
-文件编号必须与 envelope 中的 `BlockSeq` 分开。`BlockSeq` 是逻辑数据块序号，写入块格式并参与恢复；文件编号是文件后端内部用于命名、排序和发现物理结构的编号，不能混用。
+结构身份必须与 envelope 中的 `BlockSeq` 分开。`BlockSeq` 是逻辑数据块序号，写入块格式并参与恢复；StructureId 是后端内部用于命名、排序和发现物理结构的稳定身份，不能混用。
 
-`FileLayout` 至少需要提供以下能力：
+`Layout` 至少需要提供以下能力：
 
-`active_path(file_id)` 生成活动文件路径；`archive_path(file_id)` 生成归档文件路径；`parse_active_path(path)` 和 `parse_archive_path(path)` 从目录项解析当前布局认可的文件编号。FileAppendLog 负责使用这些路径完成文件操作，FileLayout 不决定何时轮转或归档。
+`active_name(structure_id)` 生成活动资源名称；`closed_name(structure_id)` 生成已封闭资源名称；`archive_name(structure_id)` 生成归档资源名称；三个 parse 方法从资源名称解析稳定身份。具体 Builder 负责列举后端资源后交给 Layout 解析，Layout 不决定何时轮转或归档。
 
-数据库 WAL、B+ 树和 LSM 可以分别注入不同的布局实现，例如使用不同前缀、扩展名或目录；如果差异只是固定前缀和扩展名，也可以先使用配置结构，只有命名规则出现行为差异时再实现独立的 FileLayout 类型。
+数据库 WAL、B+ 树和 LSM 可以分别注入不同 Layout 实现，例如使用不同前缀、扩展名、目录或对象键命名规则；如果差异只是固定前缀和扩展名，也可以先使用配置结构，只有命名规则出现行为差异时再实现独立 Layout 类型。
 
 ## 9. 默认 V1 格式提案（尚未实现）
 
-候选字节布局全部使用小端序：
+默认 V1 字节布局全部使用小端序：
 
-`BodyLen:u32 LE + Magic:u32 LE + Version:u16 LE + Flags:u16 LE + BlockSeq:u64 LE + Payload + BodyLen:u32 LE + CRC32:u32 LE`
+`BodyLen:u32 LE + Magic:"pial" + Version:u16 LE + Flags:u16 LE + BlockSeq:u64 LE + Payload + BodyLen:u32 LE + CRC32:u32 LE`
 
 规则如下：
 
 - `BodyLen = 16 + payload_len`，其中 16 字节来自 Magic、Version、Flags 和 BlockSeq。
 - `encoded_len = BodyLen + 12`，额外 12 字节来自前置 BodyLen、后置 BodyLen 和 CRC32。
-- `BlockSeq` 从 1 开始；0 永久保留，不能表示有效 block。
-- CRC32 覆盖从前置 BodyLen 开始，到末尾 CRC32 字段之前为止的所有字节，因此包含两份 BodyLen、全部 envelope 字段和 Payload。
-- CRC32 的具体参数集必须在格式冻结时明确，不能只写算法简称。
-- 数值 Magic 尚待冻结；默认 V1 codec 当前没有实现。
+- Magic 固定为 ASCII 字节 `pial`；公共常量同时提供四字节数组和按小端解释的 u32 值。
+- Version 固定为 1。
+- BlockSeq 从 1 开始；0 永久保留，不能表示有效 block。成功追加顺序必须严格递增，但允许空洞。BlockSeq 由具体 Visitor 或上层写入协调器维护；AppendLog 不解析或维护该序号。
+- CRC32 使用 `crc32fast::Hasher` 的标准实现，覆盖从前置 BodyLen 开始，到末尾 CRC32 字段之前为止的所有字节，因此包含两份 BodyLen、全部 envelope 字段和 Payload。
+- V1 暂不支持任何 Flags，严格 decoder 遇到非零 Flags 必须返回错误。
+- 默认 V1 codec 尚未实现，但 BlockEncoder、BlockDecoder 与借用输入的 DecodedBlock 已是正式 API。
 
 ## 10. 正向解析
 
@@ -152,7 +162,7 @@ LSM 日志通常要等 memtable 刷成 SSTable 并成功提交 manifest 后才�
 
 ## 13. 最大 Payload 与 checked arithmetic
 
-Encoder 和 decoder 都必须配置明确的最大 payload。Decoder 在分配或读取大块数据前先检查上限。Encoder 必须拒绝超过实现上限或 `u32::MAX - 16` 的 payload。
+DefaultBlockCodec 通过 `DefaultBlockCodec::new(max_payload_len)` 接收调用方指定的最大 Payload。`DefaultBlockCodec::default()` 使用 4 MiB，即 `4 * 1024 * 1024` 字节。Encoder 和 decoder 都必须使用同一配置上限；Decoder 在分配或读取大块数据前先检查上限。Encoder 必须拒绝超过实现上限或 `u32::MAX - 16` 的 payload。
 
 所有 `u32` 到 `usize/u64` 的转换、`BodyLen - 16`、`BodyLen + 12`、文件偏移加减和候选起点计算都必须使用 checked arithmetic。任何溢出、下溢或不可表示的转换都作为格式错误处理。
 
@@ -204,4 +214,4 @@ Flags 可在未来表示 Payload 已压缩或加密。建议写入顺序为：�
 
 本阶段只交付公共 trait、公共类型、中文 rustdoc、crate 元数据和本文档。没有格式 codec、没有文件存储、没有网络或对象存储后端，也按阶段要求不编写测试。
 
-后续实现开始前至少需要冻结：数值 Magic、CRC32 参数集、Version 初值、Flags 位分配、最大 payload、BlockSeq 连续性规则、文件持久化协议、轮转与归档崩溃恢复流程，以及网络幂等协议。
+后续实现开始前至少需要冻结：文件持久化协议、文件 Layout 的默认命名规则、轮转与归档崩溃恢复的具体文件状态转换，以及网络幂等协议。最大 Payload 由 DefaultBlockCodec::new 的调用方配置，默认值为 4 MiB。Magic 已固定为 ASCII pial，CRC32 已固定为 crc32fast::Hasher 覆盖末尾 CRC32 之前的完整 block，Version 已固定为 1，V1 Flags 已固定为零，BlockSeq 已固定为成功追加顺序严格递增但允许空洞。
