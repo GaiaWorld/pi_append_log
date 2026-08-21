@@ -1,6 +1,6 @@
 # pi_append_log 追加日志技术设计提案
 
-> **状态说明：**当前 crate 已冻结公共 trait、默认 V1 格式常量及编解码接口；默认 V1 codec、文件存储、网络存储和对象存储均未实现。
+> **状态说明：**当前 crate 已冻结公共 trait、默认 V1 格式常量及编解码接口，并已实现默认 V1 codec；文件存储、网络存储和对象存储均未实现。
 
 ## 1. 目标与非目标
 
@@ -120,7 +120,7 @@ LSM 日志通常要等 memtable 刷成 SSTable 并成功提交 manifest 后才�
 
 数据库 WAL、B+ 树和 LSM 可以分别注入不同 Layout 实现，例如使用不同前缀、扩展名、目录或对象键命名规则；如果差异只是固定前缀和扩展名，也可以先使用配置结构，只有命名规则出现行为差异时再实现独立 Layout 类型。
 
-## 9. 默认 V1 格式提案（尚未实现）
+## 9. 默认 V1 格式
 
 默认 V1 字节布局全部使用小端序：
 
@@ -135,7 +135,7 @@ LSM 日志通常要等 memtable 刷成 SSTable 并成功提交 manifest 后才�
 - BlockSeq 从 1 开始；0 永久保留，不能表示有效 block。成功追加顺序必须严格递增，但允许空洞。BlockSeq 由具体 Visitor 或上层写入协调器维护；AppendLog 不解析或维护该序号。
 - CRC32 使用 `crc32fast::Hasher` 的标准实现，覆盖从前置 BodyLen 开始，到末尾 CRC32 字段之前为止的所有字节，因此包含两份 BodyLen、全部 envelope 字段和 Payload。
 - V1 暂不支持任何 Flags，严格 decoder 遇到非零 Flags 必须返回错误。
-- 默认 V1 codec 尚未实现，但 BlockEncoder、BlockDecoder 与借用输入的 DecodedBlock 已是正式 API。
+- DefaultBlockCodec 已实现 BlockEncoder 和 BlockDecoder；DecodedBlock 借用输入。
 
 ## 10. 正向解析
 
