@@ -1,6 +1,6 @@
 # pi_append_log 追加日志技术设计提案
 
-> **状态说明：**当前 crate 已冻结公共 trait、默认 V1 格式常量及编解码接口，并已实现默认 V1 codec；文件存储、网络存储和对象存储均未实现。
+> **状态说明：**当前 crate 已实现默认 V1 codec、默认文件 Layout 和文件存储；网络存储和对象存储尚未实现。
 
 ## 1. 目标与非目标
 
@@ -192,7 +192,7 @@ BlockSeq 是恢复、物理顺序和去重相关元数据，不是业务 Payload
 
 ### 文件存储
 
-文件后端可把一个物理结构映射为一个 segment。durable=true 通常涉及数据刷盘、恢复元数据同步，以及目录或重命名相关的持久化屏障。轮转状态必须可恢复，归档不得把活动 segment 当作已关闭对象。当前不实现文件存储。
+文件后端把一个物理结构映射为一个固定八位编号资源，状态后缀依次为 `.active`、`.closed` 和 `.archive`。`durable=true` 会在完整 block 写入后同步文件；轮转和归档使用严格的状态转换，恢复时 active 尾部可截断，closed 损坏直接失败，archive 不参与普通恢复。当前文件实现使用标准库阻塞文件 I/O，Tokio 只用于测试。
 
 ### 网络存储、不确定结果与幂等
 
@@ -212,6 +212,6 @@ Flags 可在未来表示 Payload 已压缩或加密。建议写入顺序为：�
 
 ## 20. 当前交付边界与待冻结事项
 
-本阶段只交付公共 trait、公共类型、中文 rustdoc、crate 元数据和本文档。没有格式 codec、没有文件存储、没有网络或对象存储后端，也按阶段要求不编写测试。
+本阶段已交付公共 trait、公共类型、中文 rustdoc、默认 V1 codec、默认文件 Layout、文件存储和 Tokio 集成测试。网络与对象存储后端仍未实现。
 
-后续实现开始前至少需要冻结：文件持久化协议、文件 Layout 的默认命名规则、轮转与归档崩溃恢复的具体文件状态转换，以及网络幂等协议。最大 Payload 由 DefaultBlockCodec::new 的调用方配置，默认值为 4 MiB。Magic 已固定为 ASCII pial，CRC32 已固定为 crc32fast::Hasher 覆盖末尾 CRC32 之前的完整 block，Version 已固定为 1，V1 Flags 已固定为零，BlockSeq 已固定为成功追加顺序严格递增但允许空洞。
+后续网络和对象存储实现仍需冻结各自的幂等协议、资源发布协议和故障恢复规则。最大 Payload 由 DefaultBlockCodec::new 的调用方配置，默认值为 4 MiB。Magic 已固定为 ASCII pial，CRC32 已固定为 crc32fast::Hasher 覆盖末尾 CRC32 之前的完整 block，Version 已固定为 1，V1 Flags 已固定为零，BlockSeq 已固定为成功追加顺序严格递增但允许空洞。
