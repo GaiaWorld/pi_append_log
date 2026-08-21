@@ -8,6 +8,8 @@
 
 pub mod format;
 
+pub mod file;
+
 pub mod storage;
 
 pub use format::{
