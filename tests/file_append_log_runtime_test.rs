@@ -12,6 +12,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1000);
 struct TempDir(PathBuf);
 
 impl TempDir {
+    // 为每个运行期测试创建独立目录，保证文件状态和恢复结果互不影响。
     fn new() -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -25,16 +26,19 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    // 测试结束后删除临时文件。
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 fn builder(path: PathBuf, limit: u64) -> FileAppendLogBuilder<DefaultFileLayout> {
+    // 构造使用指定物理文件大小阈值的文件日志 Builder。
     FileAppendLogBuilder::new(path.clone(), limit, DefaultFileLayout::new(path))
 }
 
 #[tokio::test]
+// 验证 durable append 可重启读取，达到阈值只返回提示而不自动轮转。
 async fn append_reports_threshold_without_automatic_rotation_and_durable_data_survives_restart() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
@@ -64,6 +68,7 @@ async fn append_reports_threshold_without_automatic_rotation_and_durable_data_su
 }
 
 #[tokio::test]
+// 验证 rotate 返回的 Closed 只归档对应结构，重复 archive 幂等成功，不能影响其他日志目录。
 async fn explicit_rotation_and_archive_target_the_returned_closed_handle() {
     let first_temp = TempDir::new();
     let second_temp = TempDir::new();
@@ -95,6 +100,7 @@ async fn explicit_rotation_and_archive_target_the_returned_closed_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// 验证多个 Tokio 任务并发 append 时，两个完整 envelope 都可恢复，说明 block 没有发生字节交错。
 async fn concurrent_appends_produce_complete_blocks_without_interleaving() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
@@ -126,8 +132,10 @@ async fn concurrent_appends_produce_complete_blocks_without_interleaving() {
 }
 
 mod pi_append_log_test_visitor {
+    // 运行期测试用 Visitor：复制收到的借用 block，仅用于在回调返回后断言恢复数量。
     #[derive(Default)]
     pub struct Collector {
+        // 保存 Visitor 回调次数对应的完整 block 副本。
         pub blocks: Vec<Vec<u8>>,
     }
 

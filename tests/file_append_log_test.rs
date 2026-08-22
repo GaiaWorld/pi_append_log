@@ -10,10 +10,12 @@ use pi_append_log::{AppendLog, AppendLogBuilder, AppendLogVisitor, AppendOptions
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
+    // 测试专用临时目录；Drop 时递归删除，避免测试文件污染系统临时目录。
     path: PathBuf,
 }
 
 impl TempDir {
+    // 使用进程号和原子递增编号生成测试隔离目录，避免并行测试冲突。
     fn new() -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -27,6 +29,7 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    // 测试结束后清理目录；Windows 下由测试显式关闭文件句柄后再执行清理。
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -34,7 +37,9 @@ impl Drop for TempDir {
 
 #[derive(Default)]
 struct Collector {
+    // 保存 Visitor 收到的完整 envelope，便于验证读取数量和原始字节顺序。
     payloads: Vec<Vec<u8>>,
+    // 记录每个 block 后是否跨越物理结构边界。
     boundaries: Vec<bool>,
 }
 
@@ -51,10 +56,12 @@ impl AppendLogVisitor for Collector {
 }
 
 fn builder(root: PathBuf) -> FileAppendLogBuilder<DefaultFileLayout> {
+    // 使用固定阈值构造测试 Builder，重点验证恢复和生命周期行为而非阈值计算。
     FileAppendLogBuilder::new(root.clone(), 1024, DefaultFileLayout::new(root))
 }
 
 #[tokio::test]
+// 验证：轮转后生成 Closed；active 尾部半写可在重启时截断；未归档 Closed 被返回；恢复后仍可追加并归档。
 async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
@@ -120,6 +127,7 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
 }
 
 #[tokio::test]
+// 验证空 active 执行 rotate 返回 None，不创建无意义的空结构。
 async fn empty_rotation_returns_none_and_archive_is_idempotent() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();

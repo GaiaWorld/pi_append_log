@@ -120,10 +120,37 @@ impl BlockDecoder for DefaultBlockCodec {
         if input.len() < DEFAULT_ENCODED_FIXED_LEN {
             return Ok(None);
         }
-        for end in (DEFAULT_ENCODED_FIXED_LEN..=input.len()).rev() {
-            if self.decode_backward(&input[..end]).is_ok() {
-                return Ok(Some(end));
+        let mut search_end = input.len();
+        while search_end >= DEFAULT_MAGIC_BYTES.len() {
+            let Some(relative_magic) = input[..search_end]
+                .windows(DEFAULT_MAGIC_BYTES.len())
+                .rposition(|window| window == DEFAULT_MAGIC_BYTES)
+            else {
+                break;
+            };
+            let magic_start = relative_magic;
+            let Some(prefix_start) = magic_start.checked_sub(4) else {
+                search_end = magic_start;
+                continue;
+            };
+            let Ok(body_len) = read_u32(input, prefix_start).map(|length| length as usize) else {
+                search_end = magic_start;
+                continue;
+            };
+            let Ok(encoded_len) = checked_encoded_len(body_len) else {
+                search_end = magic_start;
+                continue;
+            };
+            let Some(candidate_end) = prefix_start.checked_add(encoded_len) else {
+                search_end = magic_start;
+                continue;
+            };
+            if candidate_end <= input.len()
+                && decode_exact(self.max_payload_len, &input[prefix_start..candidate_end]).is_ok()
+            {
+                return Ok(Some(candidate_end));
             }
+            search_end = magic_start;
         }
         Ok(None)
     }

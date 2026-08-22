@@ -4,6 +4,7 @@ use pi_append_log::Layout;
 use pi_append_log::file::DefaultFileLayout;
 
 #[test]
+// 验证默认布局使用固定八位十进制编号，并分别生成 active、closed、archive 三种状态名称。
 fn default_layout_uses_eight_digit_active_closed_and_archive_names() {
     let layout = DefaultFileLayout::new(PathBuf::from("logs"));
     assert_eq!(
@@ -21,6 +22,7 @@ fn default_layout_uses_eight_digit_active_closed_and_archive_names() {
 }
 
 #[test]
+// 验证布局只解析自身目录、合法八位编号和匹配状态后缀，拒绝短编号、错误状态、其他目录及零编号。
 fn default_layout_parses_only_its_own_valid_names() {
     let layout = DefaultFileLayout::new(PathBuf::from("logs"));
     assert_eq!(

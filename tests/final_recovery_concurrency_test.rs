@@ -13,6 +13,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(3000);
 struct TempDir(PathBuf);
 
 impl TempDir {
+    // 为最终恢复和并发测试创建独立临时目录。
     fn new() -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path =
@@ -23,6 +24,7 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    // 清理测试目录，避免遗留 active、closed 或 archive 文件。
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
@@ -30,6 +32,7 @@ impl Drop for TempDir {
 
 #[derive(Default)]
 struct Visitor {
+    // 只统计回调次数，用于验证 archive 忽略和恢复失败场景。
     blocks: usize,
 }
 
@@ -45,10 +48,12 @@ impl pi_append_log::AppendLogVisitor for Visitor {
 }
 
 fn builder(path: PathBuf) -> FileAppendLogBuilder<DefaultFileLayout> {
+    // 使用较大的文件阈值，避免这些测试被自动轮转提示干扰。
     FileAppendLogBuilder::new(path.clone(), 1024 * 1024, DefaultFileLayout::new(path))
 }
 
 #[tokio::test]
+// 验证 closed 文件发生尾部损坏时，Builder 不进行静默截断，而是返回 InvalidData。
 async fn closed_corruption_is_not_silently_repaired() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
@@ -84,6 +89,7 @@ async fn closed_corruption_is_not_silently_repaired() {
 }
 
 #[tokio::test]
+// 验证 archive 文件在重启恢复时被忽略，不再向 Visitor 交付已归档 block。
 async fn archive_files_are_ignored_after_restart() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
@@ -114,6 +120,7 @@ async fn archive_files_are_ignored_after_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// 验证并发 rotate 由内部状态锁串行化，最终目录中始终只有一个 active 文件。
 async fn concurrent_rotate_calls_do_not_create_duplicate_active_files() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
