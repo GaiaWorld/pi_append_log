@@ -45,14 +45,16 @@ Traits 使用 Rust 原生 `async fn`。Builder 的 visitor 以泛型 `V` 静态�
 
 `AppendLogBuilder::build(self, decoder, order, visitor)` 消耗 Builder。历史扫描、损坏识别、有效尾部定位、必要修复以及活动物理结构初始化必须在 build 阶段完成。成功后返回 `BuildResult { storage, recovered_closed }`；运行期 `AppendLog` 不提供 read，避免恢复读取与并发写入交错，并使“可写”成为初始化完成后的明确状态。未归档已封闭结构参与恢复，归档结构不参与正常恢复。
 
-`ReadOrder::Forward` 从最旧到最新访问；`Backward` 从最新到最旧访问。访问顺序只影响 visitor 的观察顺序，不减少 Builder 完成初始化所需的工作。Visitor 通过 `BlockVisitContext` 获得当前数据块之后的物理结构边界信息。
+`ReadOrder::Forward` 从最旧到最新访问；`Backward` 从最新到最旧访问。访问顺序只影响 visitor 的观察顺序，不减少 Builder 完成初始化所需的工作。Visitor 通过 `BlockVisitContext` 获得当前 block 在所属物理结构中的首尾位置。
 
 ## 5. Visitor 中断语义
 
-`AppendLogVisitor::visit` 接收完整 envelope 的借用字节切片和 `BlockVisitContext`。block 切片只在一次 `visit` 调用期间有效；需要长期保存的 Visitor 必须自行复制。Builder 按完整 block 边界逐个解码并立即调用 Visitor，不构造 `Vec<Vec<u8>>` 作为历史结果。其中 `next_block_in_new_structure` 按当前访问顺序解释：
+`AppendLogVisitor::visit` 接收完整 envelope 的借用字节切片和 `BlockVisitContext`。block 切片只在一次 `visit` 调用期间有效；需要长期保存的 Visitor 必须自行复制。Builder 按完整 block 边界逐个解码并立即调用 Visitor，不构造 `Vec<Vec<u8>>` 作为历史结果。`is_first_in_structure` 和 `is_last_in_structure` 描述当前 block 在所属物理结构中的事实位置，不随 Forward 或 Backward 读取顺序改变：
 
-- `false`：下一个访问的数据块仍属于当前物理结构；
-- `true`：下一个访问的数据块（如果存在）属于新的物理结构，或者当前数据块已经是整个访问序列中的最后一个数据块。
+- 第一个 block 为 `(true, false)`；
+- 中间 block 为 `(false, false)`；
+- 最后一个 block 为 `(false, true)`；
+- 单 block 结构为 `(true, true)`。
 
 例如物理结构为 `A1, A2` 和 `B1, B2` 时，Forward 访问顺序为 `A1(false), A2(true), B1(false), B2(true)`；Backward 访问顺序为 `B2(false), B1(true), A2(false), A1(true)`。
 

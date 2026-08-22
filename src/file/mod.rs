@@ -161,13 +161,7 @@ where
             if stopped {
                 continue;
             }
-            stopped = visit_structure(
-                &bytes,
-                decoder,
-                order,
-                position + 1 == structure_count,
-                visitor,
-            )?;
+            stopped = visit_structure(&bytes, decoder, order, visitor)?;
         }
         let namespace = self.root.clone();
         let storage = FileAppendLog {
@@ -343,7 +337,6 @@ fn visit_structure<D, V>(
     bytes: &[u8],
     decoder: &D,
     order: ReadOrder,
-    is_last_structure: bool,
     visitor: &mut V,
 ) -> io::Result<bool>
 where
@@ -364,11 +357,22 @@ where
         ranges.reverse();
     }
     for (index, (start, end)) in ranges.iter().enumerate() {
-        let next_is_new = is_last_structure || index + 1 == ranges.len();
+        let is_backward = matches!(order, ReadOrder::Backward);
+        let is_first = if is_backward {
+            index + 1 == ranges.len()
+        } else {
+            index == 0
+        };
+        let is_last = if is_backward {
+            index == 0
+        } else {
+            index + 1 == ranges.len()
+        };
         if visitor.visit(
             &bytes[*start..*end],
             BlockVisitContext {
-                next_block_in_new_structure: next_is_new,
+                is_first_in_structure: is_first,
+                is_last_in_structure: is_last,
             },
         )? {
             return Ok(true);

@@ -44,8 +44,8 @@ pub trait AppendLogVisitor {
     /// block 只在本次 visit 调用期间有效；Visitor 若要在返回后继续使用数据，必须自行复制。
     /// Builder 不会把整个历史恢复结果以 Vec<Vec<u8>> 的形式交给 Visitor。
     ///
-    /// 当 `context.next_block_in_new_structure` 为 `false` 时，下一个访问的数据块仍属于当前物理结构；
-    /// 为 `true` 时，下一个数据块（如果存在）属于新的物理结构，或者当前数据块已经是整个访问序列的最后一个数据块。
+    /// `context.is_first_in_structure` 表示当前 block 是所属物理结构的第一个 block；
+    /// `context.is_last_in_structure` 表示当前 block 是所属物理结构的最后一个 block。
     ///
     /// 返回 `Ok(false)` 表示继续读取；返回 `Ok(true)` 表示提前停止初始历史读取，但
     /// Builder 仍须完成初始化并返回 storage；返回 `Err(_)` 表示中止 build 并将错误
@@ -56,12 +56,15 @@ pub trait AppendLogVisitor {
 /// 描述历史数据块在物理结构边界上的访问上下文。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockVisitContext {
-    /// 当前数据块之后的下一个访问数据块是否属于新的物理结构。
+    /// 当前数据块是否是所属物理结构中的第一个数据块。
     ///
-    /// 当前数据块已经是整个访问序列中的最后一个数据块时，该字段也为 `true`。
-    /// 该字段始终按照当前读取顺序解释，描述访问序列中的下一个数据块，而不是固定
-    /// 物理方向上的下一个数据块。
-    pub next_block_in_new_structure: bool,
+    /// 单 block 物理结构中，该字段与 `is_last_in_structure` 同时为 `true`。
+    pub is_first_in_structure: bool,
+
+    /// 当前数据块是否是所属物理结构中的最后一个数据块。
+    ///
+    /// 该字段描述 block 在物理结构中的事实位置，不随 Forward 或 Backward 读取顺序改变。
+    pub is_last_in_structure: bool,
 }
 
 /// 追加日志物理结构的命名与发现策略。

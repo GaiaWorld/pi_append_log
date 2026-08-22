@@ -40,7 +40,7 @@ struct Collector {
     // 保存 Visitor 收到的完整 envelope，便于验证读取数量和原始字节顺序。
     payloads: Vec<Vec<u8>>,
     // 记录每个 block 后是否跨越物理结构边界。
-    boundaries: Vec<bool>,
+    boundaries: Vec<(bool, bool)>,
 }
 
 impl AppendLogVisitor for Collector {
@@ -50,7 +50,8 @@ impl AppendLogVisitor for Collector {
         context: pi_append_log::BlockVisitContext,
     ) -> std::io::Result<bool> {
         self.payloads.push(block.to_vec());
-        self.boundaries.push(context.next_block_in_new_structure);
+        self.boundaries
+            .push((context.is_first_in_structure, context.is_last_in_structure));
         Ok(false)
     }
 }
@@ -106,7 +107,10 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
         .expect("recover active tail");
     assert_eq!(recovered.recovered_closed.len(), 1);
     assert_eq!(recovered_visitor.payloads.len(), 2);
-    assert_eq!(recovered_visitor.boundaries, vec![false, true]);
+    assert_eq!(
+        recovered_visitor.boundaries,
+        vec![(true, false), (false, true)]
+    );
     assert!(
         recovered
             .storage
@@ -143,5 +147,45 @@ async fn empty_rotation_returns_none_and_archive_is_idempotent() {
             .await
             .expect("empty rotate")
             .is_none()
+    );
+}
+
+#[tokio::test]
+// 验证 Backward 读取虽然反转 block 访问顺序，但 is_first/is_last 仍描述物理结构中的真实位置。
+async fn backward_read_preserves_physical_structure_boundaries() {
+    let temp = TempDir::new();
+    let codec = DefaultBlockCodec::default();
+    let mut initial_visitor = Collector::default();
+    let result = builder(temp.path.clone())
+        .build(&codec, ReadOrder::Forward, &mut initial_visitor)
+        .await
+        .expect("build");
+    result
+        .storage
+        .append(
+            codec.encode(1, 0, b"first").unwrap(),
+            AppendOptions::default(),
+        )
+        .await
+        .unwrap();
+    result
+        .storage
+        .append(
+            codec.encode(2, 0, b"second").unwrap(),
+            AppendOptions::default(),
+        )
+        .await
+        .unwrap();
+    result.storage.rotate().await.unwrap();
+    drop(result.storage);
+
+    let mut backward_visitor = Collector::default();
+    builder(temp.path.clone())
+        .build(&codec, ReadOrder::Backward, &mut backward_visitor)
+        .await
+        .expect("backward build");
+    assert_eq!(
+        backward_visitor.boundaries,
+        vec![(false, true), (true, false)]
     );
 }
