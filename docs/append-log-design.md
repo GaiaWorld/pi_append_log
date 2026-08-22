@@ -49,7 +49,7 @@ Traits 使用 Rust 原生 `async fn`。Builder 的 visitor 以泛型 `V` 静态�
 
 ## 5. Visitor 中断语义
 
-`AppendLogVisitor::visit` 接收 `BlockVisitContext`。其中 `next_block_in_new_structure` 按当前访问顺序解释：
+`AppendLogVisitor::visit` 接收完整 envelope 的借用字节切片和 `BlockVisitContext`。block 切片只在一次 `visit` 调用期间有效；需要长期保存的 Visitor 必须自行复制。Builder 按完整 block 边界逐个解码并立即调用 Visitor，不构造 `Vec<Vec<u8>>` 作为历史结果。其中 `next_block_in_new_structure` 按当前访问顺序解释：
 
 - `false`：下一个访问的数据块仍属于当前物理结构；
 - `true`：下一个访问的数据块（如果存在）属于新的物理结构，或者当前数据块已经是整个访问序列中的最后一个数据块。
@@ -84,7 +84,7 @@ BlockSeq 由具体 Visitor 或上层写入协调器维护，不进入 BuildResul
 
 具体后端 Builder 在 `build()` 的独占初始化阶段负责恢复 active。Builder 必须先正向严格验证从文件头到候选边界的连续 block 序列；仅当无效数据是 active 物理尾部连续的半写或垃圾字节时，才可截断到最后一个完整、连续且 CRC 校验通过的 block 结束偏移。截断和必要元数据持久化必须在返回可写 storage 前完成。
 
-active 只有半写首块时截断到零；active 中间损坏、已封闭结构的半写、CRC 错误或结构错误都必须使 build 失败，不能静默修复。archive 结构不参与普通恢复。BlockDecoder 只做解析和校验，AppendLogVisitor 只消费完整 envelope，两者都不修改后端资源。
+active 只有半写首块时截断到零；active 中间损坏、已封闭结构的半写、CRC 错误或结构错误都必须使 build 失败，不能静默修复。archive 结构不参与普通恢复。BlockDecoder 只做解析和校验，AppendLogVisitor 只消费完整 envelope 的借用切片，两者都不修改后端资源；截断仍由 Builder 在恢复阶段负责。
 
 ### archive
 

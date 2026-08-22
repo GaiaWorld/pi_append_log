@@ -123,7 +123,7 @@ where
     ) -> io::Result<BuildResult<Self::Storage>>
     where
         D: BlockDecoder<Block = Vec<u8>> + Send + Sync,
-        V: AppendLogVisitor<Vec<u8>> + Send,
+        V: AppendLogVisitor + Send,
     {
         if self.file_size_limit == 0 {
             return Err(invalid_input("file size limit must be greater than zero"));
@@ -142,38 +142,32 @@ where
         let mut structures = recovered_ids.clone();
         structures.push(active_id);
         structures.sort_unstable();
-        let mut decoded = Vec::new();
-        for id in &structures {
-            let is_active = *id == active_id;
-            let path = if is_active {
-                self.layout.active_name(id)
+        let structure_count = structures.len();
+        let mut stopped = false;
+        for position in 0..structure_count {
+            let structure_index = if matches!(order, ReadOrder::Forward) {
+                position
             } else {
-                self.layout.closed_name(id)
+                structure_count - position - 1
             };
-            let blocks = read_structure(&path, decoder, is_active)?;
-            decoded.push((*id, blocks));
-        }
-        let mut ordered = decoded;
-        if matches!(order, ReadOrder::Backward) {
-            ordered.reverse();
-            for (_, blocks) in &mut ordered {
-                blocks.reverse();
+            let id = structures[structure_index];
+            let is_active = id == active_id;
+            let path = if is_active {
+                self.layout.active_name(&id)
+            } else {
+                self.layout.closed_name(&id)
+            };
+            let bytes = read_structure(&path, decoder, is_active)?;
+            if stopped {
+                continue;
             }
-        }
-        for (index, (_, blocks)) in ordered.iter().enumerate() {
-            let boundary = index + 1 == ordered.len();
-            for (block_index, block) in blocks.iter().enumerate() {
-                let next_is_new = boundary || block_index + 1 == blocks.len();
-                let stop = visitor.visit(
-                    block,
-                    BlockVisitContext {
-                        next_block_in_new_structure: next_is_new,
-                    },
-                )?;
-                if stop {
-                    break;
-                }
-            }
+            stopped = visit_structure(
+                &bytes,
+                decoder,
+                order,
+                position + 1 == structure_count,
+                visitor,
+            )?;
         }
         let namespace = self.root.clone();
         let storage = FileAppendLog {
@@ -296,7 +290,7 @@ fn read_structure<D: BlockDecoder<Block = Vec<u8>>>(
     path: &Path,
     decoder: &D,
     active: bool,
-) -> io::Result<Vec<Vec<u8>>> {
+) -> io::Result<Vec<u8>> {
     let mut file = OpenOptions::new().read(true).write(active).open(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -322,17 +316,65 @@ fn read_structure<D: BlockDecoder<Block = Vec<u8>>>(
         file.sync_all()?;
         bytes.truncate(boundary);
     }
+    validate_structure(&bytes, decoder)?;
+    Ok(bytes)
+}
+
+fn validate_structure<D: BlockDecoder<Block = Vec<u8>>>(
+    bytes: &[u8],
+    decoder: &D,
+) -> io::Result<()> {
     let mut offset = 0;
-    let mut blocks = Vec::new();
     while offset < bytes.len() {
         let decoded = decoder.decode_forward(&bytes[offset..])?;
-        let length = decoded.encoded_len();
-        blocks.push(decoded.encoded().to_vec());
         offset = offset
-            .checked_add(length)
+            .checked_add(decoded.encoded_len())
             .ok_or_else(|| invalid_data("block offset overflow"))?;
     }
-    Ok(blocks)
+    Ok(())
+}
+
+/// 按完整 block 的边界逐个调用 Visitor。
+///
+/// 结构字节只在单次 visit 调用期间借用；这里不建立 Vec<Vec<u8>>，也不会把所有 block
+/// 的拥有副本保存到恢复状态中。Backward 读取需要先得到边界偏移，但仍然按 block 顺序
+/// 逐次解码和回调。
+fn visit_structure<D, V>(
+    bytes: &[u8],
+    decoder: &D,
+    order: ReadOrder,
+    is_last_structure: bool,
+    visitor: &mut V,
+) -> io::Result<bool>
+where
+    D: BlockDecoder<Block = Vec<u8>>,
+    V: AppendLogVisitor + Send,
+{
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let decoded = decoder.decode_forward(&bytes[offset..])?;
+        let next_offset = offset
+            .checked_add(decoded.encoded_len())
+            .ok_or_else(|| invalid_data("block offset overflow"))?;
+        ranges.push((offset, next_offset));
+        offset = next_offset;
+    }
+    if matches!(order, ReadOrder::Backward) {
+        ranges.reverse();
+    }
+    for (index, (start, end)) in ranges.iter().enumerate() {
+        let next_is_new = is_last_structure || index + 1 == ranges.len();
+        if visitor.visit(
+            &bytes[*start..*end],
+            BlockVisitContext {
+                next_block_in_new_structure: next_is_new,
+            },
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl<L> FileAppendLog<L> {

@@ -38,13 +38,13 @@ struct Collector {
     boundaries: Vec<bool>,
 }
 
-impl AppendLogVisitor<Vec<u8>> for Collector {
+impl AppendLogVisitor for Collector {
     fn visit(
         &mut self,
-        block: &Vec<u8>,
+        block: &[u8],
         context: pi_append_log::BlockVisitContext,
     ) -> std::io::Result<bool> {
-        self.payloads.push(block.clone());
+        self.payloads.push(block.to_vec());
         self.boundaries.push(context.next_block_in_new_structure);
         Ok(false)
     }

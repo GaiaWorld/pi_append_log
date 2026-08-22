@@ -38,11 +38,11 @@ pub enum ReadOrder {
 ///
 /// 历史读取仅允许发生在 `AppendLogBuilder::build` 中；运行期 `AppendLog` 不提供读取
 /// 操作。
-pub trait AppendLogVisitor<B>
-where
-    B: AsRef<[u8]> + Clone + Send + Sync + 'static,
-{
+pub trait AppendLogVisitor {
     /// 访问一个已提交的历史数据块及其物理结构边界上下文。
+    ///
+    /// block 只在本次 visit 调用期间有效；Visitor 若要在返回后继续使用数据，必须自行复制。
+    /// Builder 不会把整个历史恢复结果以 Vec<Vec<u8>> 的形式交给 Visitor。
     ///
     /// 当 `context.next_block_in_new_structure` 为 `false` 时，下一个访问的数据块仍属于当前物理结构；
     /// 为 `true` 时，下一个数据块（如果存在）属于新的物理结构，或者当前数据块已经是整个访问序列的最后一个数据块。
@@ -50,7 +50,7 @@ where
     /// 返回 `Ok(false)` 表示继续读取；返回 `Ok(true)` 表示提前停止初始历史读取，但
     /// Builder 仍须完成初始化并返回 storage；返回 `Err(_)` 表示中止 build 并将错误
     /// 返回给调用方。
-    fn visit(&mut self, block: &B, context: BlockVisitContext) -> io::Result<bool>;
+    fn visit(&mut self, block: &[u8], context: BlockVisitContext) -> io::Result<bool>;
 }
 
 /// 描述历史数据块在物理结构边界上的访问上下文。
@@ -179,5 +179,5 @@ pub trait AppendLogBuilder: Send {
     ) -> io::Result<BuildResult<Self::Storage>>
     where
         D: BlockDecoder<Block = <Self::Storage as AppendLog>::Block> + Send + Sync,
-        V: AppendLogVisitor<<Self::Storage as AppendLog>::Block> + Send;
+        V: AppendLogVisitor + Send;
 }

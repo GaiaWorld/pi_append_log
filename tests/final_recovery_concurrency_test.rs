@@ -33,10 +33,10 @@ struct Visitor {
     blocks: usize,
 }
 
-impl pi_append_log::AppendLogVisitor<Vec<u8>> for Visitor {
+impl pi_append_log::AppendLogVisitor for Visitor {
     fn visit(
         &mut self,
-        _block: &Vec<u8>,
+        _block: &[u8],
         _context: pi_append_log::BlockVisitContext,
     ) -> std::io::Result<bool> {
         self.blocks += 1;

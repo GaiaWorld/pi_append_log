@@ -131,13 +131,13 @@ mod pi_append_log_test_visitor {
         pub blocks: Vec<Vec<u8>>,
     }
 
-    impl pi_append_log::AppendLogVisitor<Vec<u8>> for Collector {
+    impl pi_append_log::AppendLogVisitor for Collector {
         fn visit(
             &mut self,
-            block: &Vec<u8>,
+            block: &[u8],
             _context: pi_append_log::BlockVisitContext,
         ) -> std::io::Result<bool> {
-            self.blocks.push(block.clone());
+            self.blocks.push(block.to_vec());
             Ok(false)
         }
     }
