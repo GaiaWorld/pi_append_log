@@ -81,16 +81,14 @@ pub struct FileClosed {
 /// 文件追加日志的初始化 Builder。
 pub struct FileAppendLogBuilder<L> {
     root: PathBuf,
-    file_size_limit: u64,
     layout: L,
 }
 
 impl<L> FileAppendLogBuilder<L> {
     /// 创建文件追加日志 Builder。
-    pub fn new(root: impl Into<PathBuf>, file_size_limit: u64, layout: L) -> Self {
+    pub fn new(root: impl Into<PathBuf>, layout: L) -> Self {
         Self {
             root: root.into(),
-            file_size_limit,
             layout,
         }
     }
@@ -104,7 +102,6 @@ pub struct FileAppendLog<L> {
 
 struct FileState<L> {
     root: PathBuf,
-    file_size_limit: u64,
     layout: L,
     active_id: u64,
 }
@@ -125,9 +122,6 @@ where
         D: BlockDecoder<Block = Vec<u8>> + Send + Sync,
         V: AppendLogVisitor + Send,
     {
-        if self.file_size_limit == 0 {
-            return Err(invalid_input("file size limit must be greater than zero"));
-        }
         fs::create_dir_all(&self.root)?;
         let discovered = discover(&self.root, &self.layout)?;
         let active_id = match discovered.active_id {
@@ -167,7 +161,6 @@ where
         let storage = FileAppendLog {
             state: Arc::new(Mutex::new(FileState {
                 root: self.root,
-                file_size_limit: self.file_size_limit,
                 layout: self.layout,
                 active_id,
             })),
@@ -193,7 +186,7 @@ where
     type Block = Vec<u8>;
     type Closed = FileClosed;
 
-    async fn append(&self, block: Self::Block, options: crate::AppendOptions) -> io::Result<bool> {
+    async fn append(&self, block: Self::Block, options: crate::AppendOptions) -> io::Result<u64> {
         if block.is_empty() {
             return Err(invalid_input("block must not be empty"));
         }
@@ -205,7 +198,7 @@ where
             file.sync_all()?;
         }
         let length = file.metadata()?.len();
-        Ok(length >= state.file_size_limit)
+        Ok(length)
     }
 
     async fn rotate(&self) -> io::Result<Option<Self::Closed>> {

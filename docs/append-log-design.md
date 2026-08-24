@@ -72,7 +72,9 @@ BlockSeq 由具体 Visitor 或上层写入协调器维护，不进入 BuildResul
 
 ### append
 
-`append(block, options) -> io::Result<bool>` 以整个 block 为操作单位。`Ok(value)` 表示完整 block 已按照选项成功接受。`true` 只表示当前物理结构达到实现建议的轮转阈值；append 不自动调用 rotate，上层决定是否以及何时轮转。`false` 表示当前不建议轮转。
+`append(block, options) -> io::Result<u64>` 以整个 block 为操作单位。`Ok(active_size)` 表示完整 block 已按照选项成功接受，返回值是该次追加完成时接收此 block 的活动物理目标大小。append 不自动调用 rotate，也不包含轮转阈值；上层根据返回大小及自身策略决定是否以及何时轮转。
+
+返回大小是该次 append 在线性化完成时的瞬时值，不是轮转承诺。返回后，并发 append 或 rotate 可以立即改变当前活动物理目标及其大小；需要把阈值判断与轮转组成更强原子操作的上层必须自行协调。
 
 `AppendOptions::default().durable == true`。durable 为 true 时，成功必须跨越实现文档声明的持久化屏障：文件后端通常需要同步数据和恢复所需元数据；远端后端需要取得其耐久模型定义的确认。此保证不超过底层介质或服务的耐久能力。durable 为 false 时，实现可在完整 block 被易失缓冲接受后返回，但不能放宽完整 block 的逻辑原子性。
 

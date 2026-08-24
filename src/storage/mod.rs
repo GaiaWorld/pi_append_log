@@ -120,13 +120,16 @@ pub trait AppendLog: Send + Sync {
 
     /// 追加一个完整数据块。
     ///
-    /// 返回 `Ok(recommend_rotate)` 表示整个数据块已按照 `options` 成功接受。返回值为
-    /// `true` 表示当前物理结构已达到实现建议的轮转阈值；追加操作本身绝不自动轮转，
-    /// 是否以及何时调用 `rotate` 由上层决定。返回 `false` 表示当前不建议轮转。
+    /// 返回 `Ok(active_size)` 表示整个数据块已按照 `options` 成功接受，返回值是
+    /// 该次追加完成时接收此数据块的活动物理目标大小。追加操作本身绝不自动轮转，
+    /// 上层根据该大小及自身策略决定是否以及何时调用 `rotate`。
+    ///
+    /// 该大小是追加在线性化完成时的瞬时值；返回后，并发追加或轮转可以立即改变当前
+    /// 活动物理目标及其大小。
     ///
     /// 返回 `Err(_)` 时，上层不可确认该数据块是否已经提交，必须把结果视为不确定，
     /// 不能据此盲目重试。成功调用的持久化边界由 `AppendOptions::durable` 定义。
-    async fn append(&self, block: Self::Block, options: AppendOptions) -> io::Result<bool>;
+    async fn append(&self, block: Self::Block, options: AppendOptions) -> io::Result<u64>;
 
     /// 结束当前活动物理追加目标，并创建或选择新的活动目标。
     ///

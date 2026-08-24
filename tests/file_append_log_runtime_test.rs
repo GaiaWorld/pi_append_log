@@ -32,34 +32,37 @@ impl Drop for TempDir {
     }
 }
 
-fn builder(path: PathBuf, limit: u64) -> FileAppendLogBuilder<DefaultFileLayout> {
-    // 构造使用指定物理文件大小阈值的文件日志 Builder。
-    FileAppendLogBuilder::new(path.clone(), limit, DefaultFileLayout::new(path))
+fn builder(path: PathBuf) -> FileAppendLogBuilder<DefaultFileLayout> {
+    FileAppendLogBuilder::new(path.clone(), DefaultFileLayout::new(path))
 }
 
 #[tokio::test]
-// 验证 durable append 可重启读取，达到阈值只返回提示而不自动轮转。
-async fn append_reports_threshold_without_automatic_rotation_and_durable_data_survives_restart() {
+// 验证 append 返回活动文件大小，外部可据此判断阈值且日志不会自动轮转。
+async fn append_reports_active_size_for_external_rotation_policy_and_durable_data_survives_restart()
+{
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
     let mut visitor = pi_append_log_test_visitor::Collector::default();
-    let result = builder(temp.0.clone(), 70)
+    let result = builder(temp.0.clone())
         .build(&codec, ReadOrder::Forward, &mut visitor)
         .await
         .expect("build");
     let block = codec.encode(1, 0, b"durable").unwrap();
     let log = result.storage;
-    assert!(
-        !log.append(block.clone(), AppendOptions::default())
-            .await
-            .unwrap()
-    );
-    assert!(log.append(block, AppendOptions::default()).await.unwrap());
+    let first_size = log
+        .append(block.clone(), AppendOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(first_size, block.len() as u64);
+    assert!(first_size < 70);
+    let second_size = log.append(block, AppendOptions::default()).await.unwrap();
+    assert_eq!(second_size, first_size * 2);
+    assert!(second_size >= 70);
     assert!(temp.0.join("00000001.active").exists());
     drop(log);
 
     let mut restarted_visitor = pi_append_log_test_visitor::Collector::default();
-    let restarted = builder(temp.0.clone(), 70)
+    let restarted = builder(temp.0.clone())
         .build(&codec, ReadOrder::Forward, &mut restarted_visitor)
         .await
         .expect("restart");
@@ -74,13 +77,13 @@ async fn explicit_rotation_and_archive_target_the_returned_closed_handle() {
     let second_temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
     let mut visitor = pi_append_log_test_visitor::Collector::default();
-    let first = builder(first_temp.0.clone(), 1024)
+    let first = builder(first_temp.0.clone())
         .build(&codec, ReadOrder::Forward, &mut visitor)
         .await
         .unwrap()
         .storage;
     let mut other_visitor = pi_append_log_test_visitor::Collector::default();
-    let other = builder(second_temp.0.clone(), 1024)
+    let other = builder(second_temp.0.clone())
         .build(&codec, ReadOrder::Forward, &mut other_visitor)
         .await
         .unwrap()
@@ -105,7 +108,7 @@ async fn concurrent_appends_produce_complete_blocks_without_interleaving() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
     let mut visitor = pi_append_log_test_visitor::Collector::default();
-    let log = builder(temp.0.clone(), 1024 * 1024)
+    let log = builder(temp.0.clone())
         .build(&codec, ReadOrder::Forward, &mut visitor)
         .await
         .unwrap()
@@ -115,15 +118,18 @@ async fn concurrent_appends_produce_complete_blocks_without_interleaving() {
     let right = Arc::clone(&shared);
     let left_block = codec.encode(1, 0, &vec![1; 1024]).unwrap();
     let right_block = codec.encode(2, 0, &vec![2; 1024]).unwrap();
+    let first_size = left_block.len() as u64;
+    let final_size = first_size + right_block.len() as u64;
     let (left_result, right_result) = tokio::join!(
         left.append(left_block, AppendOptions::default()),
         right.append(right_block, AppendOptions::default()),
     );
-    assert!(left_result.is_ok());
-    assert!(right_result.is_ok());
+    let mut sizes = [left_result.unwrap(), right_result.unwrap()];
+    sizes.sort_unstable();
+    assert_eq!(sizes, [first_size, final_size]);
     drop(shared);
     let mut restarted_visitor = pi_append_log_test_visitor::Collector::default();
-    let restarted = builder(temp.0.clone(), 1024 * 1024)
+    let restarted = builder(temp.0.clone())
         .build(&codec, ReadOrder::Forward, &mut restarted_visitor)
         .await
         .unwrap();

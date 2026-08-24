@@ -48,8 +48,7 @@ impl pi_append_log::AppendLogVisitor for Visitor {
 }
 
 fn builder(path: PathBuf) -> FileAppendLogBuilder<DefaultFileLayout> {
-    // 使用较大的文件阈值，避免这些测试被自动轮转提示干扰。
-    FileAppendLogBuilder::new(path.clone(), 1024 * 1024, DefaultFileLayout::new(path))
+    FileAppendLogBuilder::new(path.clone(), DefaultFileLayout::new(path))
 }
 
 #[tokio::test]

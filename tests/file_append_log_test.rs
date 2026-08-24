@@ -57,8 +57,7 @@ impl AppendLogVisitor for Collector {
 }
 
 fn builder(root: PathBuf) -> FileAppendLogBuilder<DefaultFileLayout> {
-    // 使用固定阈值构造测试 Builder，重点验证恢复和生命周期行为而非阈值计算。
-    FileAppendLogBuilder::new(root.clone(), 1024, DefaultFileLayout::new(root))
+    FileAppendLogBuilder::new(root.clone(), DefaultFileLayout::new(root))
 }
 
 #[tokio::test]
@@ -74,16 +73,16 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
     let log = result.storage;
     let first = codec.encode(1, 0, b"first").expect("encode first");
     let second = codec.encode(2, 0, b"second").expect("encode second");
-    assert!(
-        !log.append(first.clone(), AppendOptions::default())
-            .await
-            .expect("append first")
-    );
-    assert!(
-        !log.append(second.clone(), AppendOptions::default())
-            .await
-            .expect("append second")
-    );
+    let first_size = log
+        .append(first.clone(), AppendOptions::default())
+        .await
+        .expect("append first");
+    assert_eq!(first_size, first.len() as u64);
+    let second_size = log
+        .append(second.clone(), AppendOptions::default())
+        .await
+        .expect("append second");
+    assert_eq!(second_size, (first.len() + second.len()) as u64);
     let closed = log
         .rotate()
         .await
