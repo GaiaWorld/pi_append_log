@@ -3,6 +3,11 @@ name = "pi_append_log"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+description = "Storage-agnostic append-only block log traits, codec, layout, and file backend"
+license = "MIT"
+readme = "README.md"
+keywords = ["append-log", "storage", "persistence", "wal"]
+categories = ["data-structures", "filesystem"]
 
 [dependencies]
 crc32fast = "1"
