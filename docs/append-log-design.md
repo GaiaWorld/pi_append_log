@@ -14,8 +14,7 @@
 
 ### 非目标
 
-- 当前阶段不实现默认 V1 codec 的行为或任何具体存储后端。
-- 当前阶段不实现文件、网络、对象存储或其他具体后端。
+- 网络和对象存储后端尚未实现。
 - 不提供运行期读取、随机读取、查询、删除或原地更新。
 - 不规定具体轮转阈值、归档介质、并发调度器或运行时。
 - 不在 `append` 内自动轮转。
@@ -25,9 +24,9 @@
 
 公共 API 分为 `src/storage/mod.rs` 与 `src/format/mod.rs`，由 crate 根重新导出。领域名称固定为 `AppendLog`、`AppendLogBuilder`、`AppendLogVisitor`、`Layout`、`BlockEncoder` 和 `BlockDecoder`；`Closed` 是 `AppendLog` 的关联类型。不使用 WAL、Journal 或 BlockStorage，以免把通用抽象绑定到某种用途或介质。
 
-`AppendLog: Send + Sync`。关联类型 `Block` 满足 `AsRef<[u8]> + Clone + Send + Sync + 'static`：`AsRef<[u8]>` 提供稳定字节视图；`Clone` 允许具体实现按自身缓冲或异步边界策略持有值，但接口不强制克隆；线程和生命周期约束允许 block 安全跨任务或后端边界。
+`AppendLog: Send + Sync`。运行期追加不固定 `Block` 关联类型；`append` 和 `append_stream` 对每次调用的输入类型做静态泛型分发，并要求输入实现 `pi_async_fs::DetachableWriteBuffer`。拥有型缓冲可直接移动，共享载体可共享底层存储，借用输入由底层按取消与生命周期要求安全脱离。
 
-错误统一使用 `io::Result`，使本地与远端 I/O 错误可以保留来源。运行期 `AppendLog` 的方法使用 `&self`，具体实现必须在内部协调并发追加、轮转和归档。
+错误统一使用 `pi_result::Result`，以稳定的 `ErrorKind` 分类公开失败，同时保留本地与远端 I/O 的来源和上下文。运行期 `AppendLog` 的方法使用 `&self`，具体实现必须在内部协调并发追加、轮转和归档。
 
 `AppendLog::Closed` 是具体实现定义的已封闭结构句柄。上层只保存并回传该句柄，不依赖文件名、路径、对象 key 或其他物理表示。这样可以把轮转时机与归档时机解耦，也能在多个 AppendLog 实例之间保存对应的待归档结构。
 
@@ -39,7 +38,7 @@
 
 Traits 使用 Rust 原生 `async fn`。Builder 的 visitor 以泛型 `V` 静态分发，返回的 storage 由关联类型静态确定。这样无需 `BoxFuture`、堆分配、手写 Future 生命周期或异步 trait 宏依赖，也让实现可由编译器单态化。
 
-代价是这些包含原生异步方法的 traits 不以 trait object 动态分发为当前目标；具体异步方法返回 Future 的额外 `Send` 能力由实现和调用环境决定。crate 使用 edition 2024，并把最低 Rust 版本设为 1.85，满足原生 trait async fn 和 edition 需求。
+代价是这些包含原生异步方法的 traits 不以 trait object 动态分发为当前目标；具体异步方法返回 Future 的额外 `Send` 能力由实现和调用环境决定。crate 使用 edition 2024；Cargo manifest 当前不声明 MSRV。实际兼容版本取决于依赖和工具链要求，以 CI 与发布验证结果为准。
 
 ## 4. Builder 一次性恢复
 
@@ -72,11 +71,13 @@ BlockSeq 由具体 Visitor 或上层写入协调器维护，不进入 BuildResul
 
 ### append
 
-`append(block, options) -> io::Result<u64>` 以整个 block 为操作单位。`Ok(active_size)` 表示完整 block 已按照选项成功接受，返回值是该次追加完成时接收此 block 的活动物理目标大小。append 不自动调用 rotate，也不包含轮转阈值；上层根据返回大小及自身策略决定是否以及何时轮转。
+`append(block, options) -> pi_result::Result<u64>` 接受任意 `pi_async_fs::DetachableWriteBuffer`，并以整个 block 为操作单位。`Ok(active_size)` 表示完整 block 已按照选项成功接受，返回值是该次追加完成时接收此 block 的活动物理目标大小。append 不自动调用 rotate，也不包含轮转阈值；上层根据返回大小及自身策略决定是否以及何时轮转。
+
+`append_stream(stream, options) -> pi_result::Result<u64>` 将异步流中的非空 chunk 作为一个逻辑 block 连续追加。整个流消费期间，命中同一规范化 namespace 的受管 append、rotate 和 archive 不会插入 chunk 之间。空流或全部为空的流返回 `InvalidInput`；首个非空 chunk 的首次底层 append 开始前，stream 错误或取消没有文件副作用，不使 namespace 失效。首次底层 append 开始后，流失败、取消、append/flush/byte_len 失败会保留已经追加的前缀并传播原错误，不执行回滚，同时使共享 namespace 进入 `InvalidState`；同一 namespace 的后续实例和 Builder 必须重建。
 
 返回大小是该次 append 在线性化完成时的瞬时值，不是轮转承诺。返回后，并发 append 或 rotate 可以立即改变当前活动物理目标及其大小；需要把阈值判断与轮转组成更强原子操作的上层必须自行协调。
 
-`AppendOptions::default().durable == true`。durable 为 true 时，成功必须跨越实现文档声明的持久化屏障：文件后端通常需要同步数据和恢复所需元数据；远端后端需要取得其耐久模型定义的确认。此保证不超过底层介质或服务的耐久能力。durable 为 false 时，实现可在完整 block 被易失缓冲接受后返回，但不能放宽完整 block 的逻辑原子性。
+`AppendOptions::default().durable == true`。durable 为 true 时，成功必须跨越实现文档声明的持久化屏障：文件后端通常需要同步数据和恢复所需元数据；远端后端需要取得其耐久模型定义的确认。此保证不超过底层介质或服务的耐久能力。对文件后端而言，文件自身的数据和元数据 flush 成功不等价于父目录中的 rename/create 已达到掉电级持久化；如需求要求强掉电命名空间耐久，当前能力不足。durable 为 false 时，实现可在完整 block 被易失缓冲接受后返回，但不能放宽完整 block 的逻辑原子性。
 
 `Err` 表示结果不确定：上层不可确认 block 是否已提交，也不能仅凭错误断言“没有写入”。超时、断连、进程崩溃或同步失败都可能发生在后端已经接受数据之后。
 
@@ -120,7 +121,7 @@ LSM 日志通常要等 memtable 刷成 SSTable 并成功提交 manifest 后才�
 
 `Layout` 至少需要提供以下能力：
 
-`active_name(structure_id)` 生成活动资源名称；`closed_name(structure_id)` 生成已封闭资源名称；`archive_name(structure_id)` 生成归档资源名称；三个 parse 方法从资源名称解析稳定身份。具体 Builder 负责列举后端资源后交给 Layout 解析，Layout 不决定何时轮转或归档。
+`segment_name(structure_id)` 生成 segment 资源名称；`archive_name(structure_id)` 生成归档资源名称；`parse_segment_name` 与 `parse_archive_name` 从资源名称解析稳定身份。文件实现把 root 直接子项中的无后缀 segment 按编号发现，最大编号是 active，较小编号是 closed，允许缺号；archive 不参加恢复。Layout 不决定何时轮转或归档。
 
 数据库 WAL、B+ 树和 LSM 可以分别注入不同 Layout 实现，例如使用不同前缀、扩展名、目录或对象键命名规则；如果差异只是固定前缀和扩展名，也可以先使用配置结构，只有命名规则出现行为差异时再实现独立 Layout 类型。
 
@@ -162,7 +163,7 @@ LSM 日志通常要等 memtable 刷成 SSTable 并成功提交 manifest 后才�
 
 物理尾部可能包含半条记录、旧扇区内容或任意垃圾，不能直接信任最后四或八个字节。恢复器应从物理尾部逐字节向前回退候选尾端。对每个候选都执行：长度下限与上限、checked arithmetic、双 BodyLen、Magic、Version、Flags、非零及合理的 BlockSeq、CRC32 校验。只有全部通过后才能确定有效尾部。
 
-逐字节回退是正确性基线。未来可增加有界窗口、索引或向量化搜索优化，但不得减少验证项目。发现有效尾部后，文件实现可按其恢复策略截断其后的垃圾；截断和元数据持久化仍属于未来实现。
+逐字节回退是正确性基线。未来可增加有界窗口、索引或向量化搜索优化，但不得减少验证项目。发现有效尾部后，文件后端可截断 active 尾部，并执行数据和元数据 flush；但目录项持久化边界尚未被 FileFlushMode 证明，不声称掉电级 rename/create 目录耐久。
 
 ## 13. 最大 Payload 与 checked arithmetic
 
@@ -178,7 +179,7 @@ V1 必须冻结已知 flags 掩码。默认严格 decoder 遇到未知位应拒�
 
 Magic 用于快速排除非目标格式，Version 选择具体 decoder。新版本可以改变 envelope、校验算法或扩展字段。写入端在一个物理结构中应产生明确版本，迁移可选择轮转边界。
 
-兼容旧 CRC32 格式时，应由探测层根据 Magic、Version 或外部元数据选择多个 decoder，而不是让单个 decoder 猜测字段含义。每个 decoder 必须具有独立、完整且可验证的边界规则。当前没有实现任何 decoder。
+兼容旧 CRC32 格式时，应由探测层根据 Magic、Version 或外部元数据选择多个 decoder，而不是让单个 decoder 猜测字段含义。每个 decoder 必须具有独立、完整且可验证的边界规则。DefaultBlockCodec 已实现 BlockDecoder；未来可扩展多个 decoder。
 
 ## 16. 不设置 HeaderLen 的权衡
 
@@ -196,7 +197,7 @@ BlockSeq 是恢复、物理顺序和去重相关元数据，不是业务 Payload
 
 ### 文件存储
 
-文件后端把一个物理结构映射为一个固定八位编号资源，状态后缀依次为 `.active`、`.closed` 和 `.archive`。`durable=true` 会在完整 block 写入后同步文件；轮转和归档使用严格的状态转换，恢复时 active 尾部可截断，closed 损坏直接失败，archive 不参与普通恢复。当前文件实现使用标准库阻塞文件 I/O，Tokio 只用于测试。
+文件后端把一个物理结构映射为一个固定八位编号 segment，segment 无后缀，归档资源使用 `.archive`。最大 segment 编号是 active，较小编号是 closed；允许结构编号缺号。rotate 不重命名旧 segment，而是 flush 当前 segment 后直接创建下一个编号。`durable=true` 会在完整 block 或完整 stream 写入后通过 `pi_async_fs::FileIo` 执行强刷新；轮转和归档使用带提交证据的严格状态转换；archive 当前仅支持同一 namespace 内 rename，不支持跨磁盘 copy，恢复时 active 尾部可截断，closed 损坏直接失败，archive 不参与普通恢复。当前文件实现使用 `pi_async_fs::LocalFileNamespace` 和 `FileIo`，不绑定异步运行时；集成测试由 Tokio 驱动。
 
 ### 网络存储、不确定结果与幂等
 
@@ -219,3 +220,7 @@ Flags 可在未来表示 Payload 已压缩或加密。建议写入顺序为：�
 本阶段已交付公共 trait、公共类型、中文 rustdoc、默认 V1 codec、默认文件 Layout、文件存储和 Tokio 集成测试。网络与对象存储后端仍未实现。
 
 后续网络和对象存储实现仍需冻结各自的幂等协议、资源发布协议和故障恢复规则。最大 Payload 由 DefaultBlockCodec::new 的调用方配置，默认值为 4 MiB。Magic 已固定为 ASCII pial，CRC32 已固定为 crc32fast::Hasher 覆盖末尾 CRC32 之前的完整 block，Version 已固定为 1，V1 Flags 已固定为零，BlockSeq 已固定为成功追加顺序严格递增但允许空洞。
+
+## 0.1 -> 0.2 Migration Notes
+
+0.2 是破坏性升级。迁移时将 Layout 的 active/closed 命名改为 segment_name/archive_name；segment 不带后缀，最大 ID 是 active，允许缺号，rotate 不重命名旧 segment。AppendLog 移除 Block 关联类型，append 改用 DetachableWriteBuffer 并新增 append_stream，公共错误统一为 pi_result::Result。文件归档仍只在同一 namespace 内执行 rename，不支持跨磁盘 copy。

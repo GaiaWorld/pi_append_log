@@ -3,6 +3,7 @@
 use std::io;
 
 use crc32fast::Hasher;
+use pi_result::InteropResultExt;
 
 /// 默认 V1 envelope 的 ASCII Magic 字节序列。
 pub const DEFAULT_MAGIC_BYTES: [u8; 4] = *b"pial";
@@ -59,7 +60,7 @@ impl Default for DefaultBlockCodec {
 impl BlockEncoder for DefaultBlockCodec {
     type Block = Vec<u8>;
 
-    fn encode(&self, block_seq: u64, flags: u16, payload: &[u8]) -> io::Result<Self::Block> {
+    fn encode(&self, block_seq: u64, flags: u16, payload: &[u8]) -> pi_result::Result<Self::Block> {
         if block_seq == 0 {
             return Err(invalid_input("block sequence must be greater than zero"));
         }
@@ -91,7 +92,7 @@ impl BlockEncoder for DefaultBlockCodec {
 impl BlockDecoder for DefaultBlockCodec {
     type Block = Vec<u8>;
 
-    fn decode_forward<'a>(&self, input: &'a [u8]) -> io::Result<DecodedBlock<'a>> {
+    fn decode_forward<'a>(&self, input: &'a [u8]) -> pi_result::Result<DecodedBlock<'a>> {
         if input.len() < DEFAULT_ENCODED_FIXED_LEN {
             return Err(invalid_data("input is shorter than the V1 envelope"));
         }
@@ -103,7 +104,7 @@ impl BlockDecoder for DefaultBlockCodec {
         decode_exact(self.max_payload_len, &input[..encoded_len])
     }
 
-    fn decode_backward<'a>(&self, input: &'a [u8]) -> io::Result<DecodedBlock<'a>> {
+    fn decode_backward<'a>(&self, input: &'a [u8]) -> pi_result::Result<DecodedBlock<'a>> {
         if input.len() < DEFAULT_ENCODED_FIXED_LEN {
             return Err(invalid_data("input is shorter than the V1 envelope"));
         }
@@ -116,7 +117,7 @@ impl BlockDecoder for DefaultBlockCodec {
         decode_exact(self.max_payload_len, &input[input.len() - encoded_len..])
     }
 
-    fn find_last_complete(&self, input: &[u8]) -> io::Result<Option<usize>> {
+    fn find_last_complete(&self, input: &[u8]) -> pi_result::Result<Option<usize>> {
         if input.len() < DEFAULT_ENCODED_FIXED_LEN {
             return Ok(None);
         }
@@ -156,7 +157,7 @@ impl BlockDecoder for DefaultBlockCodec {
     }
 }
 
-fn checked_encoded_len(body_len: usize) -> io::Result<usize> {
+fn checked_encoded_len(body_len: usize) -> pi_result::Result<usize> {
     if body_len < DEFAULT_BODY_FIXED_LEN {
         return Err(invalid_data(
             "body length is smaller than the V1 fixed body",
@@ -167,7 +168,10 @@ fn checked_encoded_len(body_len: usize) -> io::Result<usize> {
         .ok_or_else(|| invalid_data("encoded length overflow"))
 }
 
-fn decode_exact<'a>(max_payload_len: usize, input: &'a [u8]) -> io::Result<DecodedBlock<'a>> {
+fn decode_exact<'a>(
+    max_payload_len: usize,
+    input: &'a [u8],
+) -> pi_result::Result<DecodedBlock<'a>> {
     let body_len = read_u32(input, 0)? as usize;
     let encoded_len = checked_encoded_len(body_len)?;
     if encoded_len != input.len() {
@@ -175,7 +179,7 @@ fn decode_exact<'a>(max_payload_len: usize, input: &'a [u8]) -> io::Result<Decod
     }
     let payload_len = body_len - DEFAULT_BODY_FIXED_LEN;
     validate_payload_len(max_payload_len, payload_len)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        .map_err(|error| invalid_data(&error.to_string()))?;
     if input[4..8] != DEFAULT_MAGIC_BYTES {
         return Err(invalid_data("invalid V1 magic"));
     }
@@ -206,21 +210,21 @@ fn decode_exact<'a>(max_payload_len: usize, input: &'a [u8]) -> io::Result<Decod
     })
 }
 
-fn read_u16(input: &[u8], offset: usize) -> io::Result<u16> {
+fn read_u16(input: &[u8], offset: usize) -> pi_result::Result<u16> {
     let bytes = input
         .get(offset..offset + 2)
         .ok_or_else(|| invalid_data("truncated u16"))?;
     Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-fn read_u32(input: &[u8], offset: usize) -> io::Result<u32> {
+fn read_u32(input: &[u8], offset: usize) -> pi_result::Result<u32> {
     let bytes = input
         .get(offset..offset + 4)
         .ok_or_else(|| invalid_data("truncated u32"))?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_u64(input: &[u8], offset: usize) -> io::Result<u64> {
+fn read_u64(input: &[u8], offset: usize) -> pi_result::Result<u64> {
     let bytes = input
         .get(offset..offset + 8)
         .ok_or_else(|| invalid_data("truncated u64"))?;
@@ -230,11 +234,13 @@ fn read_u64(input: &[u8], offset: usize) -> io::Result<u64> {
     Ok(u64::from_le_bytes(array))
 }
 
-fn invalid_data(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid_data(message: &str) -> pi_result::Error {
+    Err::<(), _>(io::Error::new(io::ErrorKind::InvalidData, message))
+        .into_classified_error()
+        .expect_err("invalid data conversion must fail")
 }
 
-fn validate_payload_len(max_payload_len: usize, payload_len: usize) -> io::Result<()> {
+fn validate_payload_len(max_payload_len: usize, payload_len: usize) -> pi_result::Result<()> {
     if payload_len > max_payload_len {
         return Err(invalid_input("payload exceeds configured maximum"));
     }
@@ -250,8 +256,10 @@ fn crc32(bytes: &[u8]) -> u32 {
     hasher.finalize()
 }
 
-fn invalid_input(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+fn invalid_input(message: &str) -> pi_result::Error {
+    Err::<(), _>(io::Error::new(io::ErrorKind::InvalidInput, message))
+        .into_classified_error()
+        .expect_err("invalid input conversion must fail")
 }
 
 /// 编码完整 envelope block 的接口。
@@ -263,7 +271,7 @@ pub trait BlockEncoder: Send + Sync {
     ///
     /// block_seq 必须大于零。具体 encoder 必须拒绝不支持的 Flags、超出最大长度的
     /// Payload 以及不能用目标格式表示的字段。
-    fn encode(&self, block_seq: u64, flags: u16, payload: &[u8]) -> io::Result<Self::Block>;
+    fn encode(&self, block_seq: u64, flags: u16, payload: &[u8]) -> pi_result::Result<Self::Block>;
 }
 
 /// 严格解码和尾部恢复探测完整 envelope block 的接口。
@@ -276,19 +284,19 @@ pub trait BlockDecoder: Send + Sync {
     /// 输入可以在当前 block 后附带更多字节；调用方通过 DecodedBlock::encoded_len
     /// 确定下一个 block 的起始位置。结构、Magic、版本、Flags、序号或 CRC32 错误都
     /// 必须直接返回错误，不能静默跳过。
-    fn decode_forward<'a>(&self, input: &'a [u8]) -> io::Result<DecodedBlock<'a>>;
+    fn decode_forward<'a>(&self, input: &'a [u8]) -> pi_result::Result<DecodedBlock<'a>>;
 
     /// 从输入末尾的候选结束位置严格反向解码一个完整 block。
     ///
     /// 输入可以在当前 block 前包含更多字节；返回的 DecodedBlock 借用其中位于末尾的
     /// 完整 block。结构、Magic、版本、Flags、序号或 CRC32 错误都必须直接返回错误。
-    fn decode_backward<'a>(&self, input: &'a [u8]) -> io::Result<DecodedBlock<'a>>;
+    fn decode_backward<'a>(&self, input: &'a [u8]) -> pi_result::Result<DecodedBlock<'a>>;
 
     /// 在可能带有半写或垃圾尾部的输入中寻找最近完整 block 的结束偏移。
     ///
     /// 此方法只用于活动结构的尾部恢复。它可以跳过文件尾部连续的半写或垃圾字节，
     /// 但不能把中间损坏静默视为正常数据。没有任何完整 block 时返回 Ok(None)。
-    fn find_last_complete(&self, input: &[u8]) -> io::Result<Option<usize>>;
+    fn find_last_complete(&self, input: &[u8]) -> pi_result::Result<Option<usize>>;
 }
 
 /// 借用输入字节的已严格验证 envelope block 视图。

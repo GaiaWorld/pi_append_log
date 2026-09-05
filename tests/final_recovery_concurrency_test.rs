@@ -41,7 +41,7 @@ impl pi_append_log::AppendLogVisitor for Visitor {
         &mut self,
         _block: &[u8],
         _context: pi_append_log::BlockVisitContext,
-    ) -> std::io::Result<bool> {
+    ) -> pi_result::Result<bool> {
         self.blocks += 1;
         Ok(false)
     }
@@ -71,7 +71,7 @@ async fn closed_corruption_is_not_silently_repaired() {
         .unwrap();
     result.storage.rotate().await.unwrap();
     drop(result.storage);
-    let closed = temp.0.join("00000001.closed");
+    let closed = temp.0.join("00000001");
     let mut file = OpenOptions::new().append(true).open(closed).unwrap();
     file.write_all(b"torn").unwrap();
     drop(file);
@@ -84,7 +84,10 @@ async fn closed_corruption_is_not_silently_repaired() {
         Ok(_) => panic!("closed corruption must fail recovery"),
         Err(error) => error,
     };
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        pi_result::ClassifyErrorKind::classify_error_kind(&error),
+        pi_result::ErrorKind::Corrupted
+    );
 }
 
 #[tokio::test]
@@ -140,10 +143,17 @@ async fn concurrent_rotate_calls_do_not_create_duplicate_active_files() {
     let (a, b) = tokio::join!(first.rotate(), second.rotate());
     assert!(a.is_ok());
     assert!(b.is_ok());
-    let active_count = fs::read_dir(&temp.0)
+    let mut segment_names: Vec<String> = fs::read_dir(&temp.0)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "active"))
-        .count();
-    assert_eq!(active_count, 1);
+        .filter(|entry| entry.path().extension().is_none())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    segment_names.sort();
+    assert_eq!(segment_names, vec!["00000001", "00000002"]);
+    assert!(segment_names.windows(2).all(|pair| pair[0] != pair[1]));
+    assert!(!temp.0.join("00000001.active").exists());
+    assert!(!temp.0.join("00000001.closed").exists());
+    assert!(!temp.0.join("00000002.active").exists());
+    assert!(!temp.0.join("00000002.closed").exists());
 }

@@ -48,7 +48,7 @@ impl AppendLogVisitor for Collector {
         &mut self,
         block: &[u8],
         context: pi_append_log::BlockVisitContext,
-    ) -> std::io::Result<bool> {
+    ) -> pi_result::Result<bool> {
         self.payloads.push(block.to_vec());
         self.boundaries
             .push((context.is_first_in_structure, context.is_last_in_structure));
@@ -90,7 +90,15 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
         .expect("non-empty closed");
     drop(log);
 
-    let active = temp.path.join("00000002.active");
+    assert!(
+        temp.path.join("00000001").exists(),
+        "rotate must not rename the old segment"
+    );
+    assert!(
+        temp.path.join("00000002").exists(),
+        "rotate must create the next segment"
+    );
+    let active = temp.path.join("00000002");
     let mut file = OpenOptions::new()
         .append(true)
         .open(&active)
@@ -127,6 +135,52 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
         .await
         .expect("archive closed");
     assert!(temp.path.join("00000001.archive").exists());
+    assert!(
+        !temp.path.join("00000001").exists(),
+        "archiving removes the segment path"
+    );
+}
+
+#[tokio::test]
+async fn recovery_allows_structure_id_gaps() {
+    let temp = TempDir::new();
+    let codec = DefaultBlockCodec::default();
+    fs::write(
+        temp.path.join("00000001"),
+        codec
+            .encode(1, 0, b"closed-one")
+            .expect("encode closed segment"),
+    )
+    .expect("write closed segment");
+    fs::write(
+        temp.path.join("00000003"),
+        codec
+            .encode(2, 0, b"active-three")
+            .expect("encode active segment"),
+    )
+    .expect("write active segment");
+
+    let mut visitor = Collector::default();
+    let recovered = builder(temp.path.clone())
+        .build(&codec, ReadOrder::Forward, &mut visitor)
+        .await
+        .expect("build must accept non-contiguous structure ids");
+
+    assert_eq!(recovered.recovered_closed.len(), 1);
+    assert!(temp.path.join("00000001").exists());
+    assert!(temp.path.join("00000003").exists());
+    assert!(!temp.path.join("00000002").exists());
+    recovered
+        .storage
+        .append(
+            codec
+                .encode(3, 0, b"append-to-three")
+                .expect("encode append"),
+            AppendOptions::default(),
+        )
+        .await
+        .expect("append must target maximum structure id");
+    assert!(!temp.path.join("00000002").exists());
 }
 
 #[tokio::test]

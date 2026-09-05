@@ -37,28 +37,45 @@ fn builder(path: PathBuf) -> FileAppendLogBuilder<DefaultFileLayout> {
 }
 
 #[tokio::test]
-// 验证 append 返回活动文件大小，外部可据此判断阈值且日志不会自动轮转。
-async fn append_reports_active_size_for_external_rotation_policy_and_durable_data_survives_restart()
-{
+// 验证 append 返回累计活动文件大小，且达到外部阈值后也不会自动轮转。
+async fn append_reports_accumulated_active_size_without_automatic_rotation() {
     let temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
     let mut visitor = pi_append_log_test_visitor::Collector::default();
-    let result = builder(temp.0.clone())
+    let log = builder(temp.0.clone())
         .build(&codec, ReadOrder::Forward, &mut visitor)
         .await
-        .expect("build");
-    let block = codec.encode(1, 0, b"durable").unwrap();
-    let log = result.storage;
+        .expect("build")
+        .storage;
+    let block = codec.encode(1, 0, b"active size").unwrap();
     let first_size = log
         .append(block.clone(), AppendOptions::default())
         .await
-        .unwrap();
+        .expect("first append");
     assert_eq!(first_size, block.len() as u64);
-    assert!(first_size < 70);
-    let second_size = log.append(block, AppendOptions::default()).await.unwrap();
+    let second_size = log
+        .append(block, AppendOptions::default())
+        .await
+        .expect("second append");
     assert_eq!(second_size, first_size * 2);
-    assert!(second_size >= 70);
-    assert!(temp.0.join("00000001.active").exists());
+    assert!(temp.0.join("00000001").exists());
+}
+
+#[tokio::test]
+// 验证 durable append 成功返回后，完整 block 可在重启时恢复。
+async fn durable_append_is_recovered_after_restart() {
+    let temp = TempDir::new();
+    let codec = DefaultBlockCodec::default();
+    let mut initial_visitor = pi_append_log_test_visitor::Collector::default();
+    let log = builder(temp.0.clone())
+        .build(&codec, ReadOrder::Forward, &mut initial_visitor)
+        .await
+        .expect("build")
+        .storage;
+    let block = codec.encode(1, 0, b"durable").unwrap();
+    log.append(block.clone(), AppendOptions::default())
+        .await
+        .expect("durable append");
     drop(log);
 
     let mut restarted_visitor = pi_append_log_test_visitor::Collector::default();
@@ -66,13 +83,13 @@ async fn append_reports_active_size_for_external_rotation_policy_and_durable_dat
         .build(&codec, ReadOrder::Forward, &mut restarted_visitor)
         .await
         .expect("restart");
-    assert_eq!(restarted_visitor.blocks.len(), 2);
-    drop(restarted);
+    assert_eq!(restarted_visitor.blocks, vec![block]);
+    drop(restarted.storage);
 }
 
 #[tokio::test]
-// 验证 rotate 返回的 Closed 只归档对应结构，重复 archive 幂等成功，不能影响其他日志目录。
-async fn explicit_rotation_and_archive_target_the_returned_closed_handle() {
+// 验证 rotate 返回的 Closed 只能归档所属 namespace 的精确结构。
+async fn returned_closed_handle_archives_exact_structure_and_rejects_other_namespace() {
     let first_temp = TempDir::new();
     let second_temp = TempDir::new();
     let codec = DefaultBlockCodec::default();
@@ -94,12 +111,81 @@ async fn explicit_rotation_and_archive_target_the_returned_closed_handle() {
             AppendOptions::default(),
         )
         .await
-        .unwrap();
-    let closed = first.rotate().await.unwrap().unwrap();
-    assert!(first.archive(closed.clone()).await.is_ok());
-    assert!(first.archive(closed).await.is_ok());
+        .expect("append before rotate");
+    let closed = first.rotate().await.unwrap().expect("non-empty closed");
+
+    assert!(other.archive(closed.clone()).await.is_err());
+    first
+        .archive(closed)
+        .await
+        .expect("archive returned handle");
+    assert!(first_temp.0.join("00000001.archive").exists());
     assert!(!second_temp.0.join("00000001.archive").exists());
-    let _ = other;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+// 验证 Windows 大小写 root alias 共享 namespace，A rotate 后可由 B archive。
+async fn windows_root_alias_can_archive_rotated_closed_handle() {
+    let temp = TempDir::new();
+    let codec = DefaultBlockCodec::default();
+    let mut first_visitor = pi_append_log_test_visitor::Collector::default();
+    let first = builder(temp.0.clone())
+        .build(&codec, ReadOrder::Forward, &mut first_visitor)
+        .await
+        .expect("build first log")
+        .storage;
+
+    let alias = PathBuf::from(temp.0.to_string_lossy().to_ascii_uppercase());
+    let mut second_visitor = pi_append_log_test_visitor::Collector::default();
+    let second = builder(alias.clone())
+        .build(&codec, ReadOrder::Forward, &mut second_visitor)
+        .await
+        .expect("build aliased log")
+        .storage;
+
+    first
+        .append(
+            codec.encode(1, 0, b"windows alias").unwrap(),
+            AppendOptions::default(),
+        )
+        .await
+        .expect("append before rotate");
+    let closed = first
+        .rotate()
+        .await
+        .expect("rotate")
+        .expect("non-empty closed");
+
+    second
+        .archive(closed)
+        .await
+        .expect("archive through root alias");
+    assert!(temp.0.join("00000001.archive").exists());
+}
+
+#[tokio::test]
+// 验证同一 Closed 句柄被重复 archive 时保持幂等成功。
+async fn repeated_archive_of_same_closed_handle_is_idempotent() {
+    let temp = TempDir::new();
+    let codec = DefaultBlockCodec::default();
+    let mut visitor = pi_append_log_test_visitor::Collector::default();
+    let log = builder(temp.0.clone())
+        .build(&codec, ReadOrder::Forward, &mut visitor)
+        .await
+        .expect("build")
+        .storage;
+    log.append(
+        codec.encode(1, 0, b"one").unwrap(),
+        AppendOptions::default(),
+    )
+    .await
+    .expect("append before rotate");
+    let closed = log.rotate().await.unwrap().expect("non-empty closed");
+
+    log.archive(closed.clone()).await.expect("first archive");
+    log.archive(closed).await.expect("repeated archive");
+    assert!(temp.0.join("00000001.archive").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -150,7 +236,7 @@ mod pi_append_log_test_visitor {
             &mut self,
             block: &[u8],
             _context: pi_append_log::BlockVisitContext,
-        ) -> std::io::Result<bool> {
+        ) -> pi_result::Result<bool> {
             self.blocks.push(block.to_vec());
             Ok(false)
         }
