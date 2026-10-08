@@ -230,7 +230,7 @@ mod pi_append_log_test_visitor {
         fn visit(
             &mut self,
             _block: &[u8],
-            _context: pi_append_log::BlockVisitContext,
+            _context: pi_append_log::BlockVisitContext<'_>,
         ) -> pi_result::Result<bool> {
             Ok(false)
         }

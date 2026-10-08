@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "pi_append_log"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-lock",
  "crc32fast",
@@ -1993,7 +1993,6 @@ dependencies = [
  "pi_logger",
  "pi_result",
  "tokio",
- "tracing",
 ]
 
 [[package]]

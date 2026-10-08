@@ -28,11 +28,15 @@
 
 错误统一使用 `pi_result::Result`，以稳定的 `ErrorKind` 分类公开失败，同时保留本地与远端 I/O 的来源和上下文。运行期 `AppendLog` 的方法使用 `&self`，具体实现必须在内部协调并发追加、轮转和归档。
 
-`AppendLog::Closed` 是具体实现定义的已封闭结构句柄。上层只保存并回传该句柄，不依赖文件名、路径、对象 key 或其他物理表示。这样可以把轮转时机与归档时机解耦，也能在多个 AppendLog 实例之间保存对应的待归档结构。
+`AppendLog::Closed: ClosedStructure` 是具体实现定义的已封闭结构句柄。公开 trait `ClosedStructure: Clone + Send + Sync + 'static` 提供 `fn structure_key(&self) -> &str`；返回值借用句柄，用于关联业务元数据，不暴露内部表示、路径或归档授权。这样可以把轮转时机与归档时机解耦。文件后端的 `FileClosed` 同时携带产生它的 owner token、`u64 structure_id` 和稳定 key，只能交回同一 owner 归档；`Arc<FileAppendLog<_>>` 的克隆仍属于同一 owner，但旧 owner drop 后重新 build 得到的新 owner 不能归档旧句柄，即使 key 相同。没有字符串转 `FileClosed` 接口。
+
+文件后端的 Layout 泛型约束为 `StructureId = u64`，统一使用至少八位十进制 ID 生成 key，例如 `00000001`；自定义 Layout 支持更宽 ID 时保留完整数字，不截断，也不把资源路径或 Debug 当作序列化。rotate、recovered_closed、active/closed visitor 均使用同一生成函数。key 不含 root、owner 或归档后缀，在同一逻辑日志范围内唯一，owner 重建及 archive 不改变 key。跨不同 root 或删除重建不保证唯一，外部使用 `(log_identity, key)`。
 
 `Layout` 只负责稳定结构身份与活动、已封闭、归档资源名称之间的映射，以及从资源名称解析结构身份。它不负责资源列举、写入、轮转或决定归档时机，因此文件、网络和对象存储后端都可以使用同一抽象；文件后端可以使用路径作为 Name，对象存储可以使用对象键，网络后端可以使用远端流名称。
 
 `AppendOptions` 只有公共字段 `durable: bool`，默认值为 `true`。`ReadOrder` 使用 `Forward` 和 `Backward`，分别表示从旧到新和从新到旧访问已提交历史。`BuildResult` 只返回恢复完成的 storage 与重启发现的未归档 Closed，不返回 BlockSeq。
+
+`log_identity` 由上层持久维护，标识一个逻辑日志的存续范围；owner 重建沿用该值，不同日志或删除后重建的日志应分配不同值。它与进程内 owner token 无关，也不是库自动赋予 root 的全局身份。持久元数据以 `(log_identity, key)` 关联结构，不能持久化 Debug 输出来代替该组合。`structure_key()` 返回值的借用绑定 Closed 句柄生命周期；句柄的 `'static` trait 约束不使返回的 `&str` 成为 `'static`，脱离句柄保存时需要复制。visitor key 则只保证在本次 visit 调用期间有效。
 
 ## 3. 静态泛型分发与不使用 BoxFuture
 
@@ -46,9 +50,30 @@ Traits 使用 Rust 原生 `async fn`。Builder 的 visitor 以泛型 `V` 静态�
 
 `ReadOrder::Forward` 从最旧到最新访问；`Backward` 从最新到最旧访问。访问顺序只影响 visitor 的观察顺序，不减少 Builder 完成初始化所需的工作。Visitor 通过 `BlockVisitContext` 获得当前 block 在所属物理结构中的首尾位置。
 
+## 4.1 文件后端的单 owner 结构与生命周期
+
+文件后端采用单 owner 模型。同一物理 `root` 在一个 owner 生命周期内只能存在一个通过 `build` 获得的 `FileAppendLog`。Builder 不使用全局 registry 协调重复 Builder 或重复实例，也不检测或拒绝重复 build；调用方必须在 build 及返回 storage 的整个生命周期内，排除同一物理 root 的其他 owner、其他进程、旁路 I/O，以及 symlink、junction、大小写或其他 locator 别名。`LocalFileNamespace` 只表示文件资源范围和文件 I/O 语境，不是进程内共享控制对象。
+
+需要多任务并发时，调用方必须共享同一个 `Arc<FileAppendLog<L>>`，而不是对同一 root 重复 build。单 owner 内的 `append`、`append_stream`、`rotate` 和 `archive` 由同一个 operation 锁串行化。目标结构为：
+
+```text
+FileAppendLog<L> {
+    root: PathBuf,
+    layout: L,
+    active_id: AtomicI64,
+    owner: Arc<OwnerToken>,
+    operation: Arc<async_lock::Mutex<()>>,
+    namespace: LocalFileNamespace,
+}
+```
+
+`active_id > 0` 表示有效当前 segment ID，`active_id < 0` 表示该 owner 已进入 Invalid；storage 仅在 build 完成后构造，因此不需要为 0 定义运行态语义。默认文件布局的结构 ID 必须能够表示为正 `i64`。`operation` 的内层 `Arc` 是为了使用 `lock_arc`，让 `MutexGuardArc` 能随 `GuardedDetached`/`GuardedRecovery` 一直存活到后台 I/O 真正停止；它不表示、也不支持多个独立 owner。
+
+`FileClosed` 绑定 owner token 与 `structure_id`。同一 storage 的 `Arc` 克隆共享 owner，可以归档该 owner 产生的句柄；旧 owner drop 后重新 build 会创建新 owner，不能归档旧 `FileClosed`。build 返回的 `recovered_closed` 必须绑定本次新 storage 的 owner，因此可以由该 storage 归档。
+
 ## 5. Visitor 中断语义
 
-`AppendLogVisitor::visit` 接收完整 envelope 的借用字节切片和 `BlockVisitContext`。block 切片只在一次 `visit` 调用期间有效；需要长期保存的 Visitor 必须自行复制。Builder 按完整 block 边界逐个解码并立即调用 Visitor，不构造 `Vec<Vec<u8>>` 作为历史结果。`is_first_in_structure` 和 `is_last_in_structure` 描述当前 block 在所属物理结构中的事实位置，不随 Forward 或 Backward 读取顺序改变：
+`AppendLogVisitor::visit` 接收完整 envelope 的借用字节切片和 `BlockVisitContext<'_>`。context 保留 Copy/Clone/Debug/Eq/PartialEq，增加 `structure_key: &str`；block 和 key 只保证在一次 `visit` 调用期间有效，需要长期保存的 Visitor 必须自行复制。同一物理结构在 Forward/Backward 中具有相同 key，active 也提供 key，但不因此成为可归档的 Closed；字符串不能授权归档。Builder 按完整 block 边界逐个解码并立即调用 Visitor，不构造 `Vec<Vec<u8>>` 作为历史结果。`is_first_in_structure` 和 `is_last_in_structure` 描述当前 block 在所属物理结构中的事实位置，不随 Forward 或 Backward 读取顺序改变：
 
 - 第一个 block 为 `(true, false)`；
 - 中间 block 为 `(false, false)`；
@@ -63,7 +88,7 @@ Visitor 返回值含义如下：
 - `Ok(true)`：停止初始历史读取，但 Builder 必须继续完成初始化并返回 storage；这不是 build 取消。
 - `Err(error)`：中止 build，不返回部分初始化的 storage，并把错误交给调用方。
 
-即使 visitor 提前停止，实现也必须通过独立的尾部扫描、元数据或后端索引完成恢复，不能把“visitor 是否消费全部历史”等同于“初始化是否完成”。`BlockVisitContext` 只描述访问序列中的物理结构边界，不改变 `Ok(true)` 作为停止读取请求的语义。
+即使 visitor 提前停止，实现也必须通过独立的尾部扫描、元数据或后端索引完成恢复，不能把“visitor 是否消费全部历史”等同于“初始化是否完成”。`BlockVisitContext<'_>` 描述物理结构身份和边界，不改变 `Ok(true)` 作为停止读取请求的语义。
 
 BlockSeq 由具体 Visitor 或上层写入协调器维护，不进入 BuildResult。需要恢复下一序号的调用方应使用一个持续返回 `Ok(false)` 的 Visitor，严格解码完整 envelope 后统计最大 BlockSeq。有效 block 在成功追加顺序上必须严格递增，但允许空洞；AppendLog 只追加完整字节块，不分配或解释序号。
 
@@ -73,7 +98,7 @@ BlockSeq 由具体 Visitor 或上层写入协调器维护，不进入 BuildResul
 
 `append(block, options) -> pi_result::Result<u64>` 接受任意 `pi_async_fs::DetachableWriteBuffer`，并以整个 block 为操作单位。`Ok(active_size)` 表示完整 block 已按照选项成功接受，返回值是该次追加完成时接收此 block 的活动物理目标大小。append 不自动调用 rotate，也不包含轮转阈值；上层根据返回大小及自身策略决定是否以及何时轮转。
 
-`append_stream(stream, options) -> pi_result::Result<u64>` 将异步流中的非空 chunk 作为一个逻辑 block 连续追加。整个流消费期间，命中同一规范化 namespace 的受管 append、rotate 和 archive 不会插入 chunk 之间。空流或全部为空的流返回 `InvalidInput`；首个非空 chunk 的首次底层 append 开始前，stream 错误或取消没有文件副作用，不使 namespace 失效。首次底层 append 开始后，流失败、取消、append/flush/byte_len 失败会保留已经追加的前缀并传播原错误，不执行回滚，同时使共享 namespace 进入 `InvalidState`；同一 namespace 的后续实例和 Builder 必须重建。
+`append_stream(stream, options) -> pi_result::Result<u64>` 将异步流中的非空 chunk 作为一个逻辑 block 连续追加。整个流消费期间，同一 owner 的 append、rotate 和 archive 不会插入 chunk 之间。空流或全部为空的流返回 `InvalidInput`；首个非空 chunk 的首次底层 append 开始前，stream 错误或取消没有文件副作用，不使 owner 失效。首次底层 append 开始后，流失败、取消、append/flush/byte_len 失败会保留已经追加的前缀并传播原错误，不执行回滚，同时只使当前 owner 进入 Invalid；后续当前 owner 的操作返回 `InvalidState`。该状态不写入共享 namespace，也不影响其他实例；调用方应 drop 当前 owner 并重新 build，由恢复规则建立新 owner。
 
 返回大小是该次 append 在线性化完成时的瞬时值，不是轮转承诺。返回后，并发 append 或 rotate 可以立即改变当前活动物理目标及其大小；需要把阈值判断与轮转组成更强原子操作的上层必须自行协调。
 
@@ -87,13 +112,13 @@ BlockSeq 由具体 Visitor 或上层写入协调器维护，不进入 BuildResul
 
 ### active 尾部恢复与截断
 
-具体后端 Builder 在 `build()` 的独占初始化阶段负责恢复 active。Builder 必须先正向严格验证从文件头到候选边界的连续 block 序列；仅当无效数据是 active 物理尾部连续的半写或垃圾字节时，才可截断到最后一个完整、连续且 CRC 校验通过的 block 结束偏移。截断和必要元数据持久化必须在返回可写 storage 前完成。
+具体后端 Builder 在 `build()` 的独占初始化阶段负责恢复 active。多个完整 block 后跟半写 block 或垃圾尾部时，Builder 截断到最后一个完整、连续且 CRC 有效的 block 结束位置，不报错；只有半写首块时该位置为 0，因此截断到 0 是同一规则的特例。截断和必要元数据持久化必须在返回可写 storage 前完成。
 
-active 只有半写首块时截断到零；active 中间损坏、已封闭结构的半写、CRC 错误或结构错误都必须使 build 失败，不能静默修复。archive 结构不参与普通恢复。BlockDecoder 只做解析和校验，AppendLogVisitor 只消费完整 envelope 的借用切片，两者都不修改后端资源；截断仍由 Builder 在恢复阶段负责。
+确定候选边界并截断后，Builder 仍必须从文件头正向严格验证保留的连续 block 链，防止尾部候选掩盖中间损坏。active 中间损坏以及 closed 结构中的半写、CRC 错误或结构错误都必须使 build 失败，不能静默修复。archive 结构不参与普通恢复。BlockDecoder 只做解析和校验，AppendLogVisitor 只消费完整 envelope 的借用切片，两者都不修改后端资源；截断仍由 Builder 在恢复阶段负责。
 
 ### archive
 
-`archive(closed)` 只归档调用方传入的、由本实例此前 `rotate` 返回的 `AppendLog::Closed` 结构，绝不根据“最后一个结构”隐式选择目标，也绝不归档当前活动结构。归档时机由上层业务决定，失败时归档是否已经完成同样可能不确定。
+`archive(closed)` 只归档调用方传入的、绑定同一 owner token 的 `AppendLog::Closed` 结构，绝不根据“最后一个结构”隐式选择目标，也绝不归档当前活动结构。句柄可以来自该 owner 的 `rotate`，或来自创建该 owner 的 build 所返回的 `recovered_closed`。旧 owner 的句柄即使指向同一 root 和 `structure_id`，也不能由重新 build 后的新 owner 归档。归档时机由上层业务决定，失败时归档是否已经完成同样可能不确定。
 
 这种设计避免了 `archive_last` 的歧义。例如在一次轮转后又发生下一次轮转时，上层仍可以准确归档第一次轮转返回的句柄，而不会误归档最近一次关闭的结构。
 
@@ -155,15 +180,13 @@ LSM 日志通常要等 memtable 刷成 SSTable 并成功提交 manifest 后才�
 
 ## 11. 反向解析
 
-从一个已知候选尾端向前解析时，先读取 CRC32 之前的后置 BodyLen，通过 `encoded_len = BodyLen + 12` 反推出候选起点。随后必须重新校验前置 BodyLen、Magic、Version、Flags、非零 BlockSeq 和 CRC32；不能只因长度看似合理就认定记录边界。
+`DefaultBlockCodec::find_last_complete` 从输入尾部向前搜索四字节 `pial` Magic 候选；对每个候选，从 Magic 前四字节读取前置 BodyLen，并用 checked arithmetic 计算候选结束位置。只有候选范围可表示且位于输入内时，才执行完整的 `decode_exact`，校验前后 BodyLen、Magic、Version、Flags、非零 BlockSeq 和 CRC32。首个通过完整校验的候选就是最靠后的有效候选，其结束位置作为结果。
 
-校验成功后，反向 visitor 按从新到旧的物理顺序交付。实现还可检查相邻有效记录的 BlockSeq 是否符合冻结的单调或连续策略，以提高损坏识别能力。
+payload 中出现的 `pial` 仅会成为候选；若完整校验失败，搜索继续向前，不会把 payload 内容误认成 block 边界。校验成功后，反向 visitor 按从新到旧的物理顺序交付。实现还可检查相邻有效记录的 BlockSeq 是否符合冻结的单调或连续策略，以提高损坏识别能力。
 
 ## 12. 半写记录与垃圾尾部
 
-物理尾部可能包含半条记录、旧扇区内容或任意垃圾，不能直接信任最后四或八个字节。恢复器应从物理尾部逐字节向前回退候选尾端。对每个候选都执行：长度下限与上限、checked arithmetic、双 BodyLen、Magic、Version、Flags、非零及合理的 BlockSeq、CRC32 校验。只有全部通过后才能确定有效尾部。
-
-逐字节回退是正确性基线。未来可增加有界窗口、索引或向量化搜索优化，但不得减少验证项目。发现有效尾部后，文件后端可截断 active 尾部，并执行数据和元数据 flush；但目录项持久化边界尚未被 FileFlushMode 证明，不声称掉电级 rename/create 目录耐久。
+物理尾部可能包含半条记录、旧扇区内容或任意垃圾，不能直接信任最后四或八个字节。恢复器使用上述 Magic 候选搜索和完整 `decode_exact` 校验定位最靠后的有效 block 结束位置；找不到有效候选时边界为 0。文件后端随后可截断 active 尾部，并执行数据和元数据 flush；但目录项持久化边界尚未被 FileFlushMode 证明，不声称掉电级 rename/create 目录耐久。
 
 ## 13. 最大 Payload 与 checked arithmetic
 
@@ -197,7 +220,7 @@ BlockSeq 是恢复、物理顺序和去重相关元数据，不是业务 Payload
 
 ### 文件存储
 
-文件后端把一个物理结构映射为一个固定八位编号 segment，segment 无后缀，归档资源使用 `.archive`。最大 segment 编号是 active，较小编号是 closed；允许结构编号缺号。rotate 不重命名旧 segment，而是 flush 当前 segment 后直接创建下一个编号。`durable=true` 会在完整 block 或完整 stream 写入后通过 `pi_async_fs::FileIo` 执行强刷新；轮转和归档使用带提交证据的严格状态转换；archive 当前仅支持同一 namespace 内 rename，不支持跨磁盘 copy，恢复时 active 尾部可截断，closed 损坏直接失败，archive 不参与普通恢复。当前文件实现使用 `pi_async_fs::LocalFileNamespace` 和 `FileIo`，不绑定异步运行时；集成测试由 Tokio 驱动。
+文件后端把一个物理结构映射为一个固定八位编号 segment，segment 无后缀，归档资源使用 `.archive`。最大 segment 编号是 active，较小编号是 closed；允许结构编号缺号。rotate 不重命名旧 segment，而是 flush 当前 segment 后直接创建下一个编号。`durable=true` 会在完整 block 或完整 stream 写入后通过 `pi_async_fs::FileIo` 执行强刷新；轮转和归档使用带提交证据的严格状态转换；archive 当前仅支持同一 namespace 内 rename，不支持跨磁盘 copy，恢复时 active 尾部可截断，closed 损坏直接失败，archive 不参与普通恢复。当前文件实现使用 `pi_async_fs::LocalFileNamespace` 和 `FileIo`，不绑定异步运行时；集成测试由 Tokio 驱动。这里的 namespace 仅表示文件资源范围和 `LocalFileNamespace` I/O 语境，不承担进程内跨实例锁、失效传播或重复 owner 协调。
 
 ### 网络存储、不确定结果与幂等
 

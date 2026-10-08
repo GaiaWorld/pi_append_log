@@ -39,7 +39,9 @@ pub enum ReadOrder {
 pub trait AppendLogVisitor {
     /// 访问一个已提交的历史数据块及其物理结构边界上下文。
     ///
-    /// block 只在本次 visit 调用期间有效；Visitor 若要在返回后继续使用数据，必须自行复制。
+    /// block 和 `context.structure_key` 只保证在本次 visit 调用期间有效；Visitor 若要在
+    /// 返回后继续使用数据或 key，必须自行复制。active 和 closed 都提供 key，但 active
+    /// 不因此成为可归档的 `Closed` 句柄。
     /// Builder 不会把整个历史恢复结果以 `Vec<Vec<u8>>` 的形式交给 Visitor。
     ///
     /// `context.is_first_in_structure` 表示当前 block 是所属物理结构的第一个 block；
@@ -48,12 +50,18 @@ pub trait AppendLogVisitor {
     /// 返回 `Ok(false)` 表示继续读取；返回 `Ok(true)` 表示提前停止初始历史读取，但
     /// Builder 仍须完成初始化并返回 storage；返回 `Err(_)` 表示中止 build 并将错误
     /// 返回给调用方。
-    fn visit(&mut self, block: &[u8], context: BlockVisitContext) -> pi_result::Result<bool>;
+    fn visit(&mut self, block: &[u8], context: BlockVisitContext<'_>) -> pi_result::Result<bool>;
 }
 
 /// 描述历史数据块在物理结构边界上的访问上下文。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BlockVisitContext {
+pub struct BlockVisitContext<'a> {
+    /// 当前物理结构在同一逻辑日志范围内的稳定 key，与读取方向及 active/closed 状态无关。
+    ///
+    /// 借用只保证在本次 visit 调用期间有效；长期保存时必须复制。跨日志使用
+    /// `(log_identity, key)` 区分；字符串不提供归档授权。
+    pub structure_key: &'a str,
+
     /// 当前数据块是否是所属物理结构中的第一个数据块。
     ///
     /// 单 block 物理结构中，该字段与 `is_last_in_structure` 同时为 `true`。
@@ -94,16 +102,30 @@ pub trait Layout: Send + Sync {
     fn parse_archive_name(&self, name: &Self::Name) -> Option<Self::StructureId>;
 }
 
+/// 具有稳定结构 key 的已封闭结构句柄。
+///
+/// key 在同一逻辑日志范围内唯一，owner 重建和归档不改变它；跨不同日志、不同 root
+/// 或删除重建不保证唯一，外部应使用 `(log_identity, key)`。key 用于关联恢复历史与
+/// 业务元数据，不是归档授权，也不能据此构造句柄。
+/// `log_identity` 由调用方持久维护；同一日志的 owner 重建沿用它，删除重建应更新它。
+/// Debug 输出只用于诊断，不是持久身份或序列化协议。
+pub trait ClosedStructure: Clone + Send + Sync + 'static {
+    /// 返回该物理结构的稳定 key；借用生命周期绑定到此句柄。
+    fn structure_key(&self) -> &str;
+}
+
 /// 已完成初始化的只追加数据块日志。
 ///
-/// 实现可以安全地在线程间移动或共享；追加、轮转和归档的并发协调由实现内部负责。
-/// 调用方不需要额外使用外部互斥锁才能获得基本并发安全。历史读取仅在 Builder 初始化阶段可用。
+/// 实现可以安全地在线程间移动或共享；具体实现必须定义并保持其 owner 生命周期内的
+/// 操作串行化语义。文件后端要求调用方在多任务间共享同一个 `Arc<FileAppendLog<_>>`，
+/// 而不是对同一 root 重复 build。历史读取仅在 Builder 初始化阶段可用。
 pub trait AppendLog: Send + Sync {
     /// 已通过 `rotate` 封闭、可在业务条件满足后交给 `archive` 的结构句柄。
     ///
-    /// 上层只保存并回传该句柄，不应依赖其内部表示、文件名、路径或对象标识。句柄将
-    /// 哪一个结构可以归档与何时归档分离，便于协调多个追加日志实例。
-    type Closed: Clone + Send + Sync + 'static;
+    /// 上层可通过 `ClosedStructure::structure_key` 关联业务元数据，但不应依赖句柄内部
+    /// 表示、文件名或路径。key 不能替代句柄授权。句柄将哪一个结构可以归档与何时
+    /// 归档分离，具体实现可限制句柄只能由产生它的 owner 归档。
+    type Closed: ClosedStructure;
 
     /// 追加一个完整数据块。
     ///
@@ -125,10 +147,10 @@ pub trait AppendLog: Send + Sync {
     /// 依次追加流中产生的非空数据块，并将整个流视为一个逻辑 block。
     ///
     /// 空流或全部为空 chunk 的流返回 `InvalidInput`，且不修改活动结构。首个非空
-    /// chunk 的首次底层 append 开始前，stream 错误或 Future 取消也不使 namespace
-    /// 失效；这类失败没有文件副作用。首次底层 append 开始后，任何后续 stream 错误、
-    /// append/flush/byte_len 错误或取消都可能留下部分前缀，并使共享 namespace 进入
-    /// `InvalidState`。同一 namespace 的后续实例和 Builder 必须重建后才能继续使用。
+    /// chunk 的首次底层 append 开始前，stream 错误或 Future 取消也不使 owner 失效；这类失败没有文件副作用。首次底层 append
+    /// 开始后，任何后续 stream 错误、append/flush/byte_len 错误或取消都可能留下部分前缀，
+    /// 并只使当前 owner 进入 `InvalidState`。该状态不写入共享 namespace，也不影响其它实例；
+    /// 调用方应丢弃当前 owner 并按恢复规则重新 build。
     ///
     /// 返回 `Err(_)` 时，上层不可确认完整逻辑 block 是否已提交，不能盲目重试。
     async fn append_stream<'a, S, B>(
@@ -152,8 +174,9 @@ pub trait AppendLog: Send + Sync {
 
     /// 归档指定的已封闭物理结构。
     ///
-    /// 该结构必须由本实例的 `rotate` 返回，且不能是当前活动结构。归档时机由上层业务
-    /// 决定，例如多个日志都完成索引落地、B+ 树根快照发布或 LSM manifest 提交之后。
+    /// 该结构必须由本实例的 `rotate` 返回，或由创建本实例的 build 返回的 `recovered_closed`
+    /// 提供，且不能是当前活动结构。文件后端还会校验 owner 绑定；旧 owner 的句柄不能交给
+    /// 重新 build 后的新 owner。归档时机由上层业务决定，例如多个日志都完成索引落地、B+ 树根快照发布或 LSM manifest 提交之后。
     /// 返回错误时，调用方不能假定归档是否完成。
     async fn archive(&self, closed: Self::Closed) -> pi_result::Result<()>;
 }
@@ -177,11 +200,9 @@ where
 /// 消耗 `self` 可确保历史恢复只发生在初始化阶段。实现可直接使用原生异步 I/O，
 /// 无需装箱 Future。
 ///
-/// 文件后端在同一进程内会按规范化 namespace 身份协调命中同一身份的受管 Builder
-/// 与运行期实例，使初始化不会和这些实例的追加或生命周期操作交错。其它进程、绕过
-/// 本 crate 的文件操作，以及后端明确视为不同 locator 的路径别名不受该协调保护；
-/// 调用方必须在初始化及返回 storage 的整个生命周期内排除这些不受管参与者。恢复
-/// 期间若检测到受管长度或 EOF 变化，返回 Conflict。
+/// 文件后端采用单 owner 模型：Builder 不使用全局 registry 协调重复 Builder 或运行期实例，
+/// 也不检测或拒绝重复 build。调用方必须在初始化及返回 storage 的整个生命周期内排除同一
+/// 物理 root 的其它 owner、其它进程、绕过本 crate 的文件操作和 locator 别名。
 pub trait AppendLogBuilder: Send {
     /// 此 Builder 初始化后产生的追加日志存储类型。
     type Storage: AppendLog;

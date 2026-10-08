@@ -22,8 +22,8 @@ pub const DEFAULT_BODY_FIXED_LEN: usize = 16;
 /// 该值包含前置 BodyLen、固定 Body、后置 BodyLen 和 CRC32。
 pub const DEFAULT_ENCODED_FIXED_LEN: usize = 28;
 
-/// 默认 DefaultBlockCodec 使用的最大 Payload 字节数，即 4 MiB。
-pub const DEFAULT_MAX_PAYLOAD_LEN: usize = 4 * 1024 * 1024;
+/// 默认 DefaultBlockCodec 使用的最大 Payload 字节数，即 64 MiB。
+pub const DEFAULT_MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
 
 /// 默认 V1 block codec 的配置。
 ///
@@ -51,7 +51,7 @@ impl DefaultBlockCodec {
 }
 
 impl Default for DefaultBlockCodec {
-    /// 使用 4 MiB 的默认最大 Payload 限制创建 codec 配置。
+    /// 使用 64 MiB 的默认最大 Payload 限制创建 codec 配置。
     fn default() -> Self {
         Self::new(DEFAULT_MAX_PAYLOAD_LEN)
     }

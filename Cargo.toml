@@ -1,6 +1,6 @@
 [package]
 name = "pi_append_log"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Storage-agnostic append-only block log traits, codec, layout, and file backend"
 license = "MIT"
@@ -13,10 +13,9 @@ categories = ["data-structures", "filesystem"]
 async-lock = "3"
 crc32fast = "1"
 futures-core = "0.3"
-pi_async_fs = "=0.1.0"
-pi_result = "0.1.1"
-tracing = "0.1"
-pi_logger = "0.9.5"
+pi_async_fs = "0.1"
+pi_result = "0.1"
+pi_logger = "0.9"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }

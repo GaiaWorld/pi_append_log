@@ -27,5 +27,5 @@ pub use format::{
 
 pub use storage::{
     AppendLog, AppendLogBuilder, AppendLogVisitor, AppendOptions, BlockVisitContext, BuildResult,
-    Layout, ReadOrder,
+    ClosedStructure, Layout, ReadOrder,
 };

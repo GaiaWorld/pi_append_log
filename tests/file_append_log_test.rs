@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pi_append_log::file::{DefaultFileLayout, FileAppendLogBuilder};
 use pi_append_log::format::{BlockEncoder, DefaultBlockCodec};
-use pi_append_log::{AppendLog, AppendLogBuilder, AppendLogVisitor, AppendOptions, ReadOrder};
+use pi_append_log::{
+    AppendLog, AppendLogBuilder, AppendLogVisitor, AppendOptions, ClosedStructure, ReadOrder,
+};
+use pi_result::{ClassifyErrorKind, ErrorKind};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -41,15 +44,17 @@ struct Collector {
     payloads: Vec<Vec<u8>>,
     // 记录每个 block 后是否跨越物理结构边界。
     boundaries: Vec<(bool, bool)>,
+    structure_keys: Vec<String>,
 }
 
 impl AppendLogVisitor for Collector {
     fn visit(
         &mut self,
         block: &[u8],
-        context: pi_append_log::BlockVisitContext,
+        context: pi_append_log::BlockVisitContext<'_>,
     ) -> pi_result::Result<bool> {
         self.payloads.push(block.to_vec());
+        self.structure_keys.push(context.structure_key.to_owned());
         self.boundaries
             .push((context.is_first_in_structure, context.is_last_in_structure));
         Ok(false)
@@ -58,6 +63,65 @@ impl AppendLogVisitor for Collector {
 
 fn builder(root: PathBuf) -> FileAppendLogBuilder<DefaultFileLayout> {
     FileAppendLogBuilder::new(root.clone(), DefaultFileLayout::new(root))
+}
+
+#[derive(Clone)]
+struct WideLayout(PathBuf);
+
+impl pi_append_log::Layout for WideLayout {
+    type StructureId = u64;
+    type Name = PathBuf;
+
+    fn segment_name(&self, id: &u64) -> PathBuf {
+        self.0.join(format!("segment-{id}"))
+    }
+
+    fn archive_name(&self, id: &u64) -> PathBuf {
+        self.0.join(format!("segment-{id}.archive"))
+    }
+
+    fn parse_segment_name(&self, name: &PathBuf) -> Option<u64> {
+        name.strip_prefix(&self.0)
+            .ok()?
+            .to_str()?
+            .strip_prefix("segment-")?
+            .parse()
+            .ok()
+    }
+
+    fn parse_archive_name(&self, name: &PathBuf) -> Option<u64> {
+        let segment = name.to_str()?.strip_suffix(".archive")?;
+        self.parse_segment_name(&PathBuf::from(segment))
+    }
+}
+
+#[tokio::test]
+async fn custom_layout_keys_preserve_wide_ids_without_resource_names() {
+    let temp = TempDir::new();
+    let codec = DefaultBlockCodec::default();
+    fs::write(
+        temp.path.join("segment-100000001"),
+        codec.encode(1, 0, b"closed").unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path.join("segment-100000002"),
+        codec.encode(2, 0, b"active").unwrap(),
+    )
+    .unwrap();
+    let mut visitor = Collector::default();
+    let result = FileAppendLogBuilder::new(temp.path.clone(), WideLayout(temp.path.clone()))
+        .build(&codec, ReadOrder::Forward, &mut visitor)
+        .await
+        .unwrap();
+    assert_eq!(visitor.structure_keys, vec!["100000001", "100000002"]);
+    assert_eq!(result.recovered_closed[0].structure_key(), "100000001");
+    let closed = result.storage.rotate().await.unwrap().unwrap();
+    assert_eq!(closed.structure_key(), "100000002");
+    let retained = closed.clone();
+    result.storage.archive(closed).await.unwrap();
+    assert_eq!(retained.structure_key(), "100000002");
+    assert!(temp.path.join("segment-100000002.archive").exists());
 }
 
 #[tokio::test]
@@ -88,6 +152,7 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
         .await
         .expect("rotate")
         .expect("non-empty closed");
+    assert_eq!(closed.structure_key(), "00000001");
     drop(log);
 
     assert!(
@@ -113,32 +178,105 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
         .await
         .expect("recover active tail");
     assert_eq!(recovered.recovered_closed.len(), 1);
+    assert_eq!(
+        recovered.recovered_closed[0].structure_key(),
+        closed.structure_key()
+    );
+    assert_ne!(recovered.recovered_closed[0], closed);
     assert_eq!(recovered_visitor.payloads.len(), 2);
     assert_eq!(
         recovered_visitor.boundaries,
         vec![(true, false), (false, true)]
     );
-    assert!(
-        recovered
-            .storage
-            .append(
-                codec.encode(3, 0, b"third").unwrap(),
-                AppendOptions::default()
-            )
-            .await
-            .is_ok()
-    );
 
-    recovered
-        .storage
+    let recovered_storage = recovered.storage;
+    let recovered_closed = recovered
+        .recovered_closed
+        .into_iter()
+        .next()
+        .expect("one recovered closed handle");
+    let error = recovered_storage
         .archive(closed)
         .await
-        .expect("archive closed");
+        .expect_err("new owner must reject old owner's closed handle");
+    assert_eq!(error.classify_error_kind(), ErrorKind::InvalidInput);
+
+    recovered_storage
+        .append(
+            codec.encode(3, 0, b"third").expect("encode third"),
+            AppendOptions::default(),
+        )
+        .await
+        .expect("invalid foreign handle must not invalidate recovered owner");
+    let retained = recovered_closed.clone();
+    recovered_storage
+        .archive(recovered_closed)
+        .await
+        .expect("archive recovered closed");
+    assert_eq!(retained.structure_key(), "00000001");
+    recovered_storage
+        .archive(retained)
+        .await
+        .expect("same owner idempotent archive");
     assert!(temp.path.join("00000001.archive").exists());
     assert!(
         !temp.path.join("00000001").exists(),
         "archiving removes the segment path"
     );
+}
+
+#[tokio::test]
+async fn active_with_complete_blocks_and_torn_tail_is_truncated_to_last_complete_boundary() {
+    let temp = TempDir::new();
+    let codec = DefaultBlockCodec::default();
+    let mut visitor = Collector::default();
+    let result = builder(temp.path.clone())
+        .build(&codec, ReadOrder::Forward, &mut visitor)
+        .await
+        .expect("initial build");
+    let first = codec.encode(1, 0, b"first").expect("encode first");
+    let second = codec.encode(2, 0, b"second").expect("encode second");
+    let third = codec.encode(3, 0, b"third").expect("encode third");
+    result
+        .storage
+        .append(first.clone(), AppendOptions::default())
+        .await
+        .expect("append first");
+    result
+        .storage
+        .append(second.clone(), AppendOptions::default())
+        .await
+        .expect("append second");
+    drop(result.storage);
+
+    let active = temp.path.join("00000001");
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&active)
+        .expect("open active");
+    file.write_all(&third[..third.len() / 2])
+        .expect("write torn third block");
+    drop(file);
+
+    let mut recovered_visitor = Collector::default();
+    let recovered = builder(temp.path.clone())
+        .build(&codec, ReadOrder::Forward, &mut recovered_visitor)
+        .await
+        .expect("recover torn active tail");
+    assert_eq!(
+        recovered_visitor.payloads,
+        vec![first.clone(), second.clone()]
+    );
+    let complete = [first, second].concat();
+    assert_eq!(fs::read(&active).expect("read recovered active"), complete);
+    recovered
+        .storage
+        .append(
+            codec.encode(4, 0, b"fourth").expect("encode fourth"),
+            AppendOptions::default(),
+        )
+        .await
+        .expect("append after recovery");
 }
 
 #[tokio::test]
@@ -229,8 +367,31 @@ async fn backward_read_preserves_physical_structure_boundaries() {
         )
         .await
         .unwrap();
-    result.storage.rotate().await.unwrap();
+    let closed = result.storage.rotate().await.unwrap().unwrap();
+    result
+        .storage
+        .append(
+            codec.encode(3, 0, b"active").unwrap(),
+            AppendOptions::default(),
+        )
+        .await
+        .unwrap();
     drop(result.storage);
+
+    let mut forward_visitor = Collector::default();
+    let forward = builder(temp.path.clone())
+        .build(&codec, ReadOrder::Forward, &mut forward_visitor)
+        .await
+        .expect("forward build");
+    assert_eq!(
+        forward_visitor.structure_keys,
+        vec![closed.structure_key(), closed.structure_key(), "00000002"]
+    );
+    assert_eq!(
+        forward_visitor.boundaries,
+        vec![(true, false), (false, true), (true, true)]
+    );
+    drop(forward.storage);
 
     let mut backward_visitor = Collector::default();
     builder(temp.path.clone())
@@ -239,6 +400,13 @@ async fn backward_read_preserves_physical_structure_boundaries() {
         .expect("backward build");
     assert_eq!(
         backward_visitor.boundaries,
-        vec![(false, true), (true, false)]
+        vec![(true, true), (false, true), (true, false)]
     );
+    assert_eq!(
+        backward_visitor.structure_keys,
+        vec!["00000002", closed.structure_key(), closed.structure_key()]
+    );
+    let mut reversed = forward_visitor.payloads;
+    reversed.reverse();
+    assert_eq!(backward_visitor.payloads, reversed);
 }

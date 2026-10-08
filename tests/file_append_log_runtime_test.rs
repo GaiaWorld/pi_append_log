@@ -123,47 +123,6 @@ async fn returned_closed_handle_archives_exact_structure_and_rejects_other_names
     assert!(!second_temp.0.join("00000001.archive").exists());
 }
 
-#[cfg(windows)]
-#[tokio::test]
-// 验证 Windows 大小写 root alias 共享 namespace，A rotate 后可由 B archive。
-async fn windows_root_alias_can_archive_rotated_closed_handle() {
-    let temp = TempDir::new();
-    let codec = DefaultBlockCodec::default();
-    let mut first_visitor = pi_append_log_test_visitor::Collector::default();
-    let first = builder(temp.0.clone())
-        .build(&codec, ReadOrder::Forward, &mut first_visitor)
-        .await
-        .expect("build first log")
-        .storage;
-
-    let alias = PathBuf::from(temp.0.to_string_lossy().to_ascii_uppercase());
-    let mut second_visitor = pi_append_log_test_visitor::Collector::default();
-    let second = builder(alias.clone())
-        .build(&codec, ReadOrder::Forward, &mut second_visitor)
-        .await
-        .expect("build aliased log")
-        .storage;
-
-    first
-        .append(
-            codec.encode(1, 0, b"windows alias").unwrap(),
-            AppendOptions::default(),
-        )
-        .await
-        .expect("append before rotate");
-    let closed = first
-        .rotate()
-        .await
-        .expect("rotate")
-        .expect("non-empty closed");
-
-    second
-        .archive(closed)
-        .await
-        .expect("archive through root alias");
-    assert!(temp.0.join("00000001.archive").exists());
-}
-
 #[tokio::test]
 // 验证同一 Closed 句柄被重复 archive 时保持幂等成功。
 async fn repeated_archive_of_same_closed_handle_is_idempotent() {
@@ -235,7 +194,7 @@ mod pi_append_log_test_visitor {
         fn visit(
             &mut self,
             block: &[u8],
-            _context: pi_append_log::BlockVisitContext,
+            _context: pi_append_log::BlockVisitContext<'_>,
         ) -> pi_result::Result<bool> {
             self.blocks.push(block.to_vec());
             Ok(false)

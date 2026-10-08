@@ -1,22 +1,20 @@
 //! 使用异步文件命名空间的追加日志实现和默认布局。
 
-use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use futures_core::Stream;
 use pi_async_fs::{
     CreateTargetEvidence, FileAccessMode, FileFlushMode, FileIo, FileNamespace, LocalFileNamespace,
     ReadGrowthLimit, RenameCommitEvidence,
 };
-use pi_result::{ClassifyErrorKind, InteropResultExt};
-use tracing::warn;
+use pi_result::ClassifyErrorKind;
 
 use crate::format::BlockDecoder;
 use crate::storage::{
-    AppendLog, AppendLogBuilder, AppendLogVisitor, BlockVisitContext, BuildResult, Layout,
-    ReadOrder,
+    AppendLog, AppendLogBuilder, AppendLogVisitor, BlockVisitContext, BuildResult, ClosedStructure,
+    Layout, ReadOrder,
 };
 
 /// 固定八位十进制文件名的默认布局。
@@ -37,11 +35,12 @@ impl Layout for DefaultFileLayout {
     type Name = PathBuf;
 
     fn segment_name(&self, structure_id: &Self::StructureId) -> Self::Name {
-        self.root.join(format!("{structure_id:08}"))
+        self.root.join(structure_key(*structure_id))
     }
 
     fn archive_name(&self, structure_id: &Self::StructureId) -> Self::Name {
-        self.root.join(format!("{structure_id:08}.archive"))
+        self.root
+            .join(format!("{}.archive", structure_key(*structure_id)))
     }
 
     fn parse_segment_name(&self, name: &Self::Name) -> Option<Self::StructureId> {
@@ -73,71 +72,8 @@ fn parse_name(path: &Path, root: &Path, state: &str) -> Option<u64> {
     (id > 0).then_some(id)
 }
 
-struct NamespaceControl {
-    operation: Arc<async_lock::Mutex<()>>,
-    ready: AtomicBool,
-    active_id: Mutex<Option<u64>>,
-}
-
-static OPERATIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<NamespaceControl>>>> = OnceLock::new();
-
-fn shared_control(root: &Path) -> Arc<NamespaceControl> {
-    let key = stable_root_key(root);
-    let registry = OPERATIONS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut operations = registry
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(control) = operations.get(&key).and_then(Weak::upgrade) {
-        return control;
-    }
-    let control = Arc::new(NamespaceControl {
-        operation: Arc::new(async_lock::Mutex::new(())),
-        ready: AtomicBool::new(true),
-        active_id: Mutex::new(None),
-    });
-    operations.insert(key, Arc::downgrade(&control));
-    control
-}
-
-fn stable_root_key(root: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in root.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            component => normalized.push(component.as_os_str()),
-        }
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(normalized.to_string_lossy().to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        normalized
-    }
-}
-
-fn same_root_path(left: &Path, right: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
-}
-
 fn validate_direct_child(root: &Path, path: &Path) -> pi_result::Result<()> {
-    if path.file_name().is_some()
-        && path
-            .parent()
-            .is_some_and(|parent| same_root_path(parent, root))
-    {
+    if path.file_name().is_some() && path.parent().is_some_and(|parent| parent == root) {
         Ok(())
     } else {
         Err(kind_error(pi_result::ErrorKind::InvalidInput))
@@ -152,19 +88,65 @@ where
     validate_direct_child(root, &layout.archive_name(&id))
 }
 
-/// 已封闭文件的归档句柄。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FileClosed {
-    /// 产生此句柄的文件存储命名空间。
-    namespace: PathBuf,
-    /// 已封闭文件的八位逻辑编号。
-    structure_id: u64,
+// 文件后端的 Layout 固定使用 u64 身份；八位是最小宽度，宽 ID 不截断。
+// key 不包含资源路径、owner 或归档后缀，确保恢复与轮转使用同一身份规范。
+fn structure_key(structure_id: u64) -> String {
+    format!("{structure_id:08}")
 }
+
+/// 已封闭文件的归档句柄。
+///
+/// 句柄由产生它的 owner 归档；同一 owner 的 `Arc<FileAppendLog<_>>` 克隆仍属该 owner。
+/// 稳定 key 是至少八位的十进制结构 ID，不含 root、owner 或归档后缀；自定义 Layout
+/// 的资源命名不影响此规范，宽于八位的 ID 保留完整数字。owner 重建和归档不改变 key，
+/// 但不同 root 或删除重建可能重复，外部应使用 `(log_identity, key)`。key 不能构造
+/// `FileClosed` 或授权归档；旧 owner 的句柄即使 key 相同仍会被新 owner 拒绝。
+pub struct FileClosed {
+    owner: Arc<OwnerToken>,
+    structure_id: u64,
+    structure_key: String,
+}
+
+impl Clone for FileClosed {
+    fn clone(&self) -> Self {
+        Self {
+            owner: Arc::clone(&self.owner),
+            structure_id: self.structure_id,
+            structure_key: self.structure_key.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FileClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FileClosed")
+            .field("structure_id", &self.structure_id)
+            .finish()
+    }
+}
+
+impl PartialEq for FileClosed {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner) && self.structure_id == other.structure_id
+    }
+}
+
+impl Eq for FileClosed {}
+
+impl ClosedStructure for FileClosed {
+    fn structure_key(&self) -> &str {
+        &self.structure_key
+    }
+}
+
+struct OwnerToken;
 
 /// 文件追加日志的初始化 Builder。
 ///
-/// root 必须是绝对路径，并在 build 到 storage 的整个生命周期保持稳定。同一对象的
-/// symlink、junction 或其它不同 locator 被视为不同 namespace；调用方不得通过别名并发访问。
+/// root 必须是绝对路径，并在 build 到 storage 的整个生命周期保持稳定。Builder 不检测
+/// 或拒绝重复 build；调用方必须排除同一物理 root 的其它 owner、其它进程、旁路 I/O 以及
+/// symlink、junction、大小写或其它 locator 别名的并发访问。
 pub struct FileAppendLogBuilder<L> {
     root: PathBuf,
     layout: L,
@@ -184,28 +166,22 @@ impl<L> FileAppendLogBuilder<L> {
 }
 
 /// 文件追加日志的运行期实现。
+///
+/// 一个物理 root 在一个 owner 生命周期内只能对应一个通过 `build` 获得的实例；调用方
+/// 负责遵守该合同。多任务应共享同一个 `Arc<FileAppendLog<L>>`，而不是重复 build。单 owner
+/// 内 append、append_stream、rotate 和 archive 使用同一个 operation 串行化。
+/// `LocalFileNamespace` 仅表示文件资源范围和 I/O 语境，不承担跨实例协调。
 pub struct FileAppendLog<L> {
-    state: Arc<Mutex<FileState<L>>>,
-    control: Arc<NamespaceControl>,
-    namespace: LocalFileNamespace,
-}
-
-struct FileState<L> {
     root: PathBuf,
     layout: L,
-    active_id: u64,
-    health: FileHealth,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FileHealth {
-    Ready,
-    Invalid,
+    active_id: AtomicI64,
+    owner: Arc<OwnerToken>,
+    operation: Arc<async_lock::Mutex<()>>,
+    namespace: LocalFileNamespace,
 }
 
 struct OperationLease {
     _guard: async_lock::MutexGuardArc<()>,
-    _control: Arc<NamespaceControl>,
 }
 
 struct GuardedWriteBuffer<B> {
@@ -278,17 +254,15 @@ impl<B: pi_async_fs::DetachableWriteBuffer> pi_async_fs::DetachableWriteBuffer
     }
 }
 
-struct AppendCommitGuard<L> {
-    state: Arc<Mutex<FileState<L>>>,
-    control: Arc<NamespaceControl>,
+struct AppendCommitGuard<'a> {
+    active_id: &'a AtomicI64,
     armed: bool,
 }
 
-impl<L> AppendCommitGuard<L> {
-    fn new(state: Arc<Mutex<FileState<L>>>, control: Arc<NamespaceControl>) -> Self {
+impl<'a> AppendCommitGuard<'a> {
+    fn new(active_id: &'a AtomicI64) -> Self {
         Self {
-            state,
-            control,
+            active_id,
             armed: true,
         }
     }
@@ -298,14 +272,10 @@ impl<L> AppendCommitGuard<L> {
     }
 }
 
-impl<L> Drop for AppendCommitGuard<L> {
+impl Drop for AppendCommitGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.control.ready.store(false, Ordering::Release);
-            self.state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .health = FileHealth::Invalid;
+            self.active_id.store(-1, Ordering::Release);
         }
     }
 }
@@ -330,12 +300,7 @@ where
             return Err(kind_error(pi_result::ErrorKind::InvalidInput));
         }
         validate_layout_paths_for_id(&self.root, &self.layout, 1)?;
-        let control = shared_control(&self.root);
-        let build_operation = Arc::clone(&control.operation);
-        let _operation = build_operation.lock().await;
-        if !control.ready.load(Ordering::Acquire) {
-            return Err(kind_error(pi_result::ErrorKind::InvalidState));
-        }
+        let _operation = Arc::new(async_lock::Mutex::new(())).lock_arc().await;
         async {
             if let Err(failure) = self.namespace.create_dir_all(&self.root).await {
                 return Err(failure.into_parts().0);
@@ -366,25 +331,11 @@ where
                     id
                 }
             };
-            let active_id = {
-                let mut shared_active_id = control
-                    .active_id
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match *shared_active_id {
-                    Some(id) => {
-                        if discovered.active_id != Some(id) {
-                            return Err(kind_error(pi_result::ErrorKind::Conflict));
-                        }
-                        validate_layout_paths_for_id(&self.root, &self.layout, id)?;
-                        id
-                    }
-                    None => {
-                        *shared_active_id = Some(discovered_active_id);
-                        discovered_active_id
-                    }
-                }
-            };
+            let active_id = discovered_active_id;
+            let active_atomic = i64::try_from(active_id)
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
 
             let recovered_ids = discovered.closed_ids.clone();
             let mut structures = recovered_ids.clone();
@@ -404,26 +355,26 @@ where
                 let path = self.layout.segment_name(&id);
                 let bytes = read_structure(&self.namespace, &path, decoder, is_active).await?;
                 if !stopped {
-                    stopped = visit_structure(&bytes, decoder, order, visitor)?;
+                    let key = structure_key(id);
+                    stopped = visit_structure(&bytes, &key, decoder, order, visitor)?;
                 }
             }
 
-            let namespace_path = self.root.clone();
+            let owner = Arc::new(OwnerToken);
             let storage = FileAppendLog {
-                state: Arc::new(Mutex::new(FileState {
-                    root: self.root,
-                    layout: self.layout,
-                    active_id,
-                    health: FileHealth::Ready,
-                })),
-                control,
+                root: self.root,
+                layout: self.layout,
+                active_id: AtomicI64::new(active_atomic),
+                owner: Arc::clone(&owner),
+                operation: Arc::new(async_lock::Mutex::new(())),
                 namespace: self.namespace,
             };
             let recovered_closed = recovered_ids
                 .into_iter()
                 .map(|structure_id| FileClosed {
-                    namespace: namespace_path.clone(),
+                    owner: Arc::clone(&owner),
                     structure_id,
+                    structure_key: structure_key(structure_id),
                 })
                 .collect();
             Ok(BuildResult {
@@ -455,16 +406,14 @@ where
             if block.as_ref().is_empty() {
                 return Err(kind_error(pi_result::ErrorKind::InvalidInput));
             }
-            let operation = Arc::clone(&self.control.operation);
+            let operation = Arc::clone(&self.operation);
             let lease = Arc::new(OperationLease {
                 _guard: operation.lock_arc().await,
-                _control: Arc::clone(&self.control),
             });
             self.ensure_ready().await?;
             let path = self.active_path()?;
             let mut file = self.open_active_append(&path).await?;
-            let mut guard =
-                AppendCommitGuard::new(Arc::clone(&self.state), Arc::clone(&self.control));
+            let mut guard = AppendCommitGuard::new(&self.active_id);
             let guarded = GuardedWriteBuffer {
                 buffer: block,
                 lease: Arc::clone(&lease),
@@ -494,10 +443,9 @@ where
         B::Recovery: Send + 'a,
     {
         async {
-            let operation = Arc::clone(&self.control.operation);
+            let operation = Arc::clone(&self.operation);
             let lease = Arc::new(OperationLease {
                 _guard: operation.lock_arc().await,
-                _control: Arc::clone(&self.control),
             });
             self.ensure_ready().await?;
             let mut stream = std::pin::pin!(stream);
@@ -515,8 +463,7 @@ where
                 buffer: first,
                 lease: Arc::clone(&lease),
             };
-            let mut guard =
-                AppendCommitGuard::new(Arc::clone(&self.state), Arc::clone(&self.control));
+            let mut guard = AppendCommitGuard::new(&self.active_id);
             if let Err(failure) = file.append(first).await {
                 return Err(failure.into_parts().0);
             }
@@ -547,111 +494,66 @@ where
 
     /// 错误或取消可能使实例进入 Invalid；后续操作返回 InvalidState，调用方须重建。
     async fn rotate(&self) -> pi_result::Result<Option<Self::Closed>> {
-        let _operation = self.control.operation.lock().await;
+        let _operation = self.operation.lock().await;
         self.ensure_ready().await?;
-        let (active_id, active_path, next_id, next_path, root) = {
-            let state = self.lock_state()?;
-            let active_id = self.shared_active_id()?;
-            validate_layout_paths_for_id(&state.root, &state.layout, active_id)?;
-            let next_id = active_id
-                .checked_add(1)
-                .ok_or_else(|| kind_error(pi_result::ErrorKind::InvalidState))?;
-            validate_layout_paths_for_id(&state.root, &state.layout, next_id)?;
-            (
-                active_id,
-                state.layout.segment_name(&active_id),
-                next_id,
-                state.layout.segment_name(&next_id),
-                state.root.clone(),
-            )
-        };
+        let active_id = self.active_id()?;
+        let active_path = self.layout.segment_name(&active_id);
+        let next_id = active_id
+            .checked_add(1)
+            .ok_or_else(|| kind_error(pi_result::ErrorKind::InvalidState))?;
+        let next_atomic = i64::try_from(next_id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
+        validate_layout_paths_for_id(&self.root, &self.layout, next_id)?;
         let length = match flush_append_barrier(&self.namespace, &active_path).await {
             Ok(length) => length,
             Err(error) => {
-                self.set_health(FileHealth::Invalid)?;
+                self.invalidate();
                 return Err(error);
             }
         };
         if length == 0 {
             return Ok(None);
         }
-
+        let next_path = self.layout.segment_name(&next_id);
         match create_new(&self.namespace, &next_path, FileAccessMode::Append).await {
             CreateOutcome::Created(mut file) => {
                 if let Err(error) = file.flush(FileFlushMode::DataAndMetadata).await {
-                    self.set_health(FileHealth::Invalid)?;
+                    self.invalidate();
                     return Err(error);
                 }
-                *self
-                    .control
-                    .active_id
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(next_id);
-                self.lock_state()?.active_id = next_id;
-                self.set_health(FileHealth::Ready)?;
+                self.active_id.store(next_atomic, Ordering::Release);
                 Ok(Some(FileClosed {
-                    namespace: root,
+                    owner: Arc::clone(&self.owner),
                     structure_id: active_id,
+                    structure_key: structure_key(active_id),
                 }))
             }
-            CreateOutcome::Failed { error, evidence: _ } => {
-                self.set_health(FileHealth::Invalid)?;
+            CreateOutcome::Failed { error, .. } => {
+                self.invalidate();
                 Err(error)
             }
         }
     }
 
     async fn archive(&self, closed: Self::Closed) -> pi_result::Result<()> {
-        let _operation = self.control.operation.lock().await;
+        let _operation = self.operation.lock().await;
         self.ensure_ready().await?;
-        let (segment_path, archive_path) = {
-            let state = self.lock_state()?;
-            if !same_root_path(&closed.namespace, &state.root)
-                || closed.structure_id == self.shared_active_id()?
-            {
-                return Err(kind_error(pi_result::ErrorKind::InvalidInput));
-            }
-            validate_layout_paths_for_id(&state.root, &state.layout, closed.structure_id)?;
-            (
-                state.layout.segment_name(&closed.structure_id),
-                state.layout.archive_name(&closed.structure_id),
-            )
-        };
+        if !Arc::ptr_eq(&closed.owner, &self.owner) || closed.structure_id == self.active_id()? {
+            return Err(kind_error(pi_result::ErrorKind::InvalidInput));
+        }
+        let segment_path = self.layout.segment_name(&closed.structure_id);
+        let archive_path = self.layout.archive_name(&closed.structure_id);
         match observe_archive_state(&self.namespace, &segment_path, &archive_path).await? {
             ArchiveState::Both => Err(kind_error(pi_result::ErrorKind::Conflict)),
             ArchiveState::Neither => Err(kind_error(pi_result::ErrorKind::NotFound)),
-            ArchiveState::ArchiveOnly => {
-                match observe_archive_state(&self.namespace, &segment_path, &archive_path).await? {
-                    ArchiveState::ArchiveOnly => Ok(()),
-                    ArchiveState::Both => Err(kind_error(pi_result::ErrorKind::Conflict)),
-                    ArchiveState::Neither => Err(kind_error(pi_result::ErrorKind::NotFound)),
-                    ArchiveState::SegmentOnly => Err(kind_error(pi_result::ErrorKind::Conflict)),
-                }
-            }
+            ArchiveState::ArchiveOnly => Ok(()),
             ArchiveState::SegmentOnly => {
                 match rename(&self.namespace, &segment_path, &archive_path).await {
                     RenameOutcome::Renamed => Ok(()),
                     RenameOutcome::Failed { error, evidence } => match evidence {
                         RenameCommitEvidence::RenamedByOperation => Ok(()),
-                        RenameCommitEvidence::NotRenamedByOperation => Err(error),
-                        RenameCommitEvidence::Unknown => {
-                            match observe_archive_state(
-                                &self.namespace,
-                                &segment_path,
-                                &archive_path,
-                            )
-                            .await
-                            {
-                                Ok(ArchiveState::ArchiveOnly) => Ok(()),
-                                Ok(ArchiveState::Both) => {
-                                    Err(kind_error(pi_result::ErrorKind::Conflict))
-                                }
-                                Ok(ArchiveState::Neither) => {
-                                    Err(kind_error(pi_result::ErrorKind::NotFound))
-                                }
-                                Ok(ArchiveState::SegmentOnly) | Err(_) => Err(error),
-                            }
-                        }
                         _ => Err(error),
                     },
                 }
@@ -779,17 +681,6 @@ async fn truncate_structure(
     }
     file.truncate(recovered_len).await?;
     file.flush(FileFlushMode::DataAndMetadata).await?;
-    let structure = path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
-    warn!(
-        structure = %structure,
-        original_len,
-        recovered_len,
-        truncated_bytes = original_len - recovered_len,
-        "truncated invalid active append-log tail"
-    );
     Ok(())
 }
 
@@ -870,6 +761,7 @@ fn validate_structure<D: BlockDecoder>(bytes: &[u8], decoder: &D) -> pi_result::
 
 fn visit_structure<D, V>(
     bytes: &[u8],
+    structure_key: &str,
     decoder: &D,
     order: ReadOrder,
     visitor: &mut V,
@@ -906,6 +798,7 @@ where
         if visitor.visit(
             &bytes[*start..*end],
             BlockVisitContext {
+                structure_key,
                 is_first_in_structure: is_first,
                 is_last_in_structure: is_last,
             },
@@ -917,56 +810,35 @@ where
 }
 
 impl<L> FileAppendLog<L> {
-    fn shared_active_id(&self) -> pi_result::Result<u64> {
-        self.control
-            .active_id
-            .lock()
-            .map_err(|_| kind_error(pi_result::ErrorKind::InvalidState))?
-            .as_ref()
-            .copied()
-            .ok_or_else(|| kind_error(pi_result::ErrorKind::InvalidState))
+    fn active_id(&self) -> pi_result::Result<u64> {
+        let value = self.active_id.load(Ordering::Acquire);
+        if value <= 0 {
+            return Err(kind_error(pi_result::ErrorKind::InvalidState));
+        }
+        u64::try_from(value).map_err(|_| kind_error(pi_result::ErrorKind::InvalidState))
     }
 
-    fn lock_state(&self) -> pi_result::Result<MutexGuard<'_, FileState<L>>> {
-        self.state
-            .lock()
-            .into_external_error_by(|_| pi_result::ErrorKind::InvalidState)
+    fn invalidate(&self) {
+        self.active_id.store(-1, Ordering::Release);
     }
 
-    // 仅防御实例已知部分成功或活动名称缺失，不防御不合作方的同路径替换。
     async fn ensure_ready(&self) -> pi_result::Result<()>
     where
         L: Layout<StructureId = u64, Name = PathBuf>,
     {
-        if !self.control.ready.load(Ordering::Acquire) {
-            return Err(kind_error(pi_result::ErrorKind::InvalidState));
-        }
-        let path = {
-            let state = self.lock_state()?;
-            if state.health != FileHealth::Ready {
-                return Err(kind_error(pi_result::ErrorKind::InvalidState));
-            }
-            state.layout.segment_name(&self.shared_active_id()?)
-        };
+        let active_id = self.active_id()?;
+        let path = self.layout.segment_name(&active_id);
         match self.namespace.try_exists(&path).await {
             Ok(true) => Ok(()),
             Ok(false) => {
-                self.set_health(FileHealth::Invalid)?;
+                self.invalidate();
                 Err(kind_error(pi_result::ErrorKind::InvalidState))
             }
             Err(error) => {
-                self.set_health(FileHealth::Invalid)?;
+                self.invalidate();
                 Err(error)
             }
         }
-    }
-
-    fn set_health(&self, health: FileHealth) -> pi_result::Result<()> {
-        self.control
-            .ready
-            .store(health == FileHealth::Ready, Ordering::Release);
-        self.lock_state()?.health = health;
-        Ok(())
     }
 
     async fn open_active_append(&self, path: &Path) -> pi_result::Result<pi_async_fs::LocalFile> {
@@ -977,7 +849,7 @@ impl<L> FileAppendLog<L> {
         {
             Ok(file) => Ok(file),
             Err(error) => {
-                self.set_health(FileHealth::Invalid)?;
+                self.invalidate();
                 Err(error)
             }
         }
@@ -987,8 +859,7 @@ impl<L> FileAppendLog<L> {
     where
         L: Layout<StructureId = u64, Name = PathBuf>,
     {
-        let state = self.lock_state()?;
-        Ok(state.layout.segment_name(&self.shared_active_id()?))
+        Ok(self.layout.segment_name(&self.active_id()?))
     }
 }
 

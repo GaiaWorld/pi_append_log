@@ -40,7 +40,7 @@ impl pi_append_log::AppendLogVisitor for Visitor {
     fn visit(
         &mut self,
         _block: &[u8],
-        _context: pi_append_log::BlockVisitContext,
+        _context: pi_append_log::BlockVisitContext<'_>,
     ) -> pi_result::Result<bool> {
         self.blocks += 1;
         Ok(false)

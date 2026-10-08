@@ -186,91 +186,6 @@ async fn cancelled_append_after_backend_access_invalidates_instance() {
     assert_eq!(error.classify_error_kind(), ErrorKind::InvalidState);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancelled_append_after_backend_access_invalidates_shared_namespace() {
-    let temp = TempDir::new();
-    let codec = DefaultBlockCodec::default();
-    let mut first_visitor = pi_append_log_test_visitor::Collector;
-    let first = Arc::new(
-        builder(temp.0.clone())
-            .build(&codec, ReadOrder::Forward, &mut first_visitor)
-            .await
-            .expect("build first instance")
-            .storage,
-    );
-    let mut second_visitor = pi_append_log_test_visitor::Collector;
-    let second = Arc::new(
-        builder(temp.0.clone())
-            .build(&codec, ReadOrder::Forward, &mut second_visitor)
-            .await
-            .expect("build second instance")
-            .storage,
-    );
-    let controlled_block = codec
-        .encode(1, 0, b"cancelled cross-instance append")
-        .expect("encode controlled block");
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
-    let access = Arc::new(ControlledAccess {
-        state: Mutex::new(ControlledState {
-            released: false,
-            started: Some(started_tx),
-        }),
-        released: Condvar::new(),
-        dropped: Mutex::new(Some(dropped_tx)),
-    });
-    let controlled = ControlledBuffer {
-        bytes: controlled_block,
-        access: Arc::clone(&access),
-    };
-
-    let first_log = Arc::clone(&first);
-    let first_task = tokio::spawn(async move {
-        first_log
-            .append(controlled, AppendOptions { durable: false })
-            .await
-    });
-    tokio::time::timeout(TEST_TIMEOUT, started_rx)
-        .await
-        .expect("pi_async_fs never accessed the detached buffer")
-        .expect("detached buffer dropped before backend access");
-
-    first_task.abort();
-    let join_error = first_task
-        .await
-        .expect_err("aborted append task must report cancellation");
-    assert!(join_error.is_cancelled());
-
-    let second_block = codec
-        .encode(2, 0, b"must reject after another instance is cancelled")
-        .expect("encode second-instance block");
-    let (started_call_tx, started_call_rx) = tokio::sync::oneshot::channel();
-    let second_log = Arc::clone(&second);
-    let second_task = tokio::spawn(async move {
-        let _ = started_call_tx.send(());
-        second_log
-            .append(second_block, AppendOptions { durable: false })
-            .await
-    });
-    started_call_rx
-        .await
-        .expect("second-instance append task never entered the call");
-
-    access.release();
-    tokio::time::timeout(TEST_TIMEOUT, dropped_rx)
-        .await
-        .expect("background append did not drain after release")
-        .expect("controlled detached drop signal was lost");
-
-    let second_result = tokio::time::timeout(TEST_TIMEOUT, second_task)
-        .await
-        .expect("second-instance append did not finish")
-        .expect("second-instance append task panicked");
-    let error = second_result
-        .expect_err("cancelled append must invalidate every instance sharing the namespace");
-    assert_eq!(error.classify_error_kind(), ErrorKind::InvalidState);
-}
-
 mod pi_append_log_test_visitor {
     pub struct Collector;
 
@@ -278,7 +193,7 @@ mod pi_append_log_test_visitor {
         fn visit(
             &mut self,
             _block: &[u8],
-            _context: pi_append_log::BlockVisitContext,
+            _context: pi_append_log::BlockVisitContext<'_>,
         ) -> pi_result::Result<bool> {
             Ok(false)
         }

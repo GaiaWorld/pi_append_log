@@ -38,7 +38,7 @@ impl AppendLogVisitor for Collector {
     fn visit(
         &mut self,
         block: &[u8],
-        _context: pi_append_log::BlockVisitContext,
+        _context: pi_append_log::BlockVisitContext<'_>,
     ) -> pi_result::Result<bool> {
         self.blocks.push(block.to_vec());
         Ok(false)
