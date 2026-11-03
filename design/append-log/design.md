@@ -1,0 +1,55 @@
+# 追加日志设计
+
+实现根：D:/dev/pi_append_log。概念见 [concepts.md](concepts.md)。
+入口：src/storage.rs（独立 trait 与共享类型）、src/file.rs ↔ src/file_inner.rs（文件生命周期与默认布局行为）、src/format.rs ↔ src/format_inner.rs（V1 codec）、src/scan.rs ↔ src/scan_inner.rs（扫描，私有子模块）。具体参数、错误和核心流程以源码壳为单一来源。
+
+独立只读设计轻审经两轮修复后通过（2026-11-02），无阻塞待定。后续 dev-impl 已达到 FLOW_COMPLETE，AL-01～AL-06 全部完成，无遗留业务桩。主对话最终实际执行 cargo fmt --check、cargo check --all-targets --offline -j1 --quiet、cargo test --offline -j1 --quiet，全部通过；117 个集成测试 0 失败，单元测试与文档测试各 0 个。实现覆盖及尚未动态验证的边界见下文。
+
+## 问题与范围
+
+为与业务 payload 和物理介质解耦的完整数据块，统一追加、独占初始化恢复、轮转与显式归档接口。当前已有默认 V1 codec、默认文件布局和文件存储；网络与对象存储尚未实现。
+
+已按确认设计完成实现，保持公共声明与壳芯边界。trait、选项、数据视图等独立定义正常组织；默认布局的命名/解析、路径检查和文件生命周期行为位于 file_inner.rs，codec 与扫描分别位于 format_inner.rs 和 scan_inner.rs，壳保留薄委托；普通构造、访问器和身份定义按原结构组织。
+
+## 已确认的可观察要求
+
+- build 消耗 Builder，在独占 root 下完成发现、校验、活动尾部恢复和必要刷新，再返回 storage 与新 owner 的 recovered_closed。visitor 提前停止只停止交付，不停止剩余恢复；visitor 错误使 build 失败。
+- 最大 segment ID 为 active，较小 ID 为 closed，允许缺号；archive 不参与正常恢复或新 ID 分配。closed 损坏失败；active 可丢弃损坏末块、半写与垃圾尾部，保留前缀须严格校验。
+- append 接受完整非空块；append_stream 将非空 chunk 作为一个逻辑块串行写入，不自动轮转。成功返回完成时活动文件字节数。
+- 底层追加开始后的错误或取消保留前缀、不回滚，仅使当前 owner 失效；后台脱离写缓冲继续持有操作锁直到结束。无效 owner 必须重新 build。
+- 默认文件布局仅支持八位非零 ID 1..=99_999_999；自定义 Layout 与稳定 key 仍允许宽 ID。Layout::validate_structure_id 是可声明的身份域能力，默认实现不增加限制，兼容现有自定义布局；默认文件布局覆写它。文件后端在任何无 Result 命名前须检查后端身份域并调用该能力，不依赖具体类型判断。运行期 active 仍须可表示为正 i64。
+- rotate 的空结构优先返回 None，不检查下一 ID。非空且下一 ID 超出 Layout 或后端范围时返回 ResourceExhausted，owner 保持可用，不创建超界文件；默认最大 ID 不创建九位文件。成功返回精确旧结构句柄，不隐式归档。不增加取消保护，也不保证取消后 owner 自动失效；下一文件创建/刷新有 await，随后同步发布 active ID。
+- 归档 prefix/suffix 按字面组合；默认 prefix 为空串、suffix 为 .archive，Some 空串覆盖默认。Some("checkpoint-"), None 对 ID 1 得 checkpoint-00000001.archive。拒绝 /、反斜杠、路径前缀和当前平台非法文件名。parse_archive_name 只解析自身标准归档名，不要求解析任意修饰名。
+- archive 校验 owner 与非 active 身份。同源目标时源存在则无操作成功，不改名，重启仍作为 segment 恢复；不存在返回 NotFound。不同路径两者存在返回 Conflict，都不存在返回 NotFound，仅目标存在即成功，仅源存在才 rename。单 owner 且无旁路修改前提下，只保证同组参数重试，不搜索其他修饰目标，不新增身份元数据或内容比较；重启使用 recovered_closed 的新 owner 句柄与同组参数。
+- scanner 面向单段稳定 &[u8]，借用输入正反扫描、零拷贝，不执行文件 I/O 或截断 mmap。构造全量验证有效连续前缀，不检查跨块序号。Strict 全段有效；RecoverActive 可丢弃损坏末块/半写/垃圾，无完整块 valid_end=0，保留前缀损坏必须失败。next 失败不推进，耗尽稳定，不建立位置数组。具体契约见 src/scan.rs。
+- codec 配置接受任意 usize；实际 Payload 同时受配置上限与 V1 u32 BodyLen 范围限制，完整编码长度还须可表示为 usize。跨块序号单调性由上层负责。
+- durable 默认 true；文件数据和元数据刷新不证明父目录 create/rename 掉电耐久。错误结果可能不确定，不能盲目重试。
+
+## 技术路径与边界
+
+原生 async trait 与泛型静态分发，不引入 BoxFuture 或异步 trait 宏；不以 trait object 为当前目标。文件实现基于 pi_async_fs 的 LocalFileNamespace 与 FileIo，不绑定运行时；现有集成测试由 Tokio 驱动。
+
+同一物理 root 只能有一个 owner；多任务共享 Arc<FileAppendLog<_>>。库不检测重复 build，调用方排除其他进程、owner、旁路 I/O 和路径别名。operation 锁仅在单 owner 内协调。
+
+芯与芯零依赖。文件恢复经 BlockDecoder 壳使用格式能力；扫描也仅依赖公开 decoder 与独立共享定义。每个芯是配对壳的私有子模块，配对函数使用委托所需的 pub(super)，私有表示不穿越公共边界。
+
+V1 字节布局、CRC 覆盖和长度上限见 src/format.rs；默认 Payload 上限为 64 MiB、Flags 为零、Magic 为 pial。版本变化显式选择 decoder；不在同一 Version 内临时扩展固定头。压缩、加密、远端幂等和对象发布协议不属于本次范围。
+
+## 实现与验证现状
+
+AL-01～AL-06 已完成，dev-impl 状态为 FLOW_COMPLETE；已确认契约保持不变，没有遗留业务桩。
+
+- 通用解码视图：DecodedBlock::new 已实现 encoded 非空、payload 实际子切片归属（含空子切片边界）和非零序号检查，flags 原样保留，不强加 V1 或 CRC。tests/decoded_block_test.rs 覆盖非 V1 外部 decoder、无复制借用、非法输入及边界。
+- 扫描：scan_inner 已实现构造时全量验证有效前缀、正反向零拷贝遍历和有效边界。tests/block_scanner_test.rs 覆盖顺序/偏移、借用地址、空输入、损坏末块/半写/垃圾、中间损坏、非单调序号、稳定耗尽，以及故障 decoder 下失败不推进。
+- 文件 build 与布局：已实现默认八位身份域、后端正 i64 范围和命名前 Layout 校验、直属路径校验、发现与活动尾部恢复；visitor 停止后仍完成恢复。tests/file_build_contract_test.rs 及恢复测试覆盖相关契约，自定义宽 ID 行为保留。
+- 轮转：已实现刷新、空结构优先、非空下一 ID 校验、独占创建与刷新后发布。tests/file_rotate_contract_test.rs 覆盖身份耗尽后 owner 可用、不生成九位默认文件、精确旧身份和共享 owner 串行化。
+- 归档：DefaultFileLayout 已实现字面修饰、缺省/显式空与非法名校验；自定义 Layout 的默认行为仍是 None/None 使用标准名，显式修饰返回 Unsupported，需支持时覆写。archive 已实现 owner 校验、同路径无操作、不同路径存在性矩阵和同组参数重试。tests/file_archive_contract_test.rs 覆盖这些行为及重启后的新 owner 句柄。
+- 既有交接项已落实：tests/append_stream_test.rs 的首 chunk 前取消场景只 build 一次并复用同一 Arc owner，验证取消后仍可追加及精确字节；tests/default_codec_test.rs 的默认上限名称与说明已统一为 64 MiB。追加、恢复、冲突、取消和共享 owner 并发测试全部通过。
+
+最终实际验证：cargo fmt --check、cargo check --all-targets --offline -j1 --quiet、cargo test --offline -j1 --quiet 全部通过；117 个集成测试 0 失败，单元测试与文档测试各 0 个。
+
+验证限制：文件 flush 和 rename 不证明父目录 create/rename 的掉电耐久。当前测试未能确定性注入底层 flush 故障、精确取消时点，以及 rename 已提交但返回错误的情形；相关分支与语义仅经源码核对，不能宣称这些边界已动态验证。已有取消场景测试通过不等于覆盖全部精确取消时点。
+
+## 兼容迁移
+
+既有 0.1 → 0.2 迁移仍适用：Layout 改用 segment_name/archive_name，AppendLog 移除 Block 关联类型，追加采用 DetachableWriteBuffer 并增加 append_stream，错误统一 pi_result::Result。archive 为 archive(closed, prefix, suffix)，旧单参调用迁为 archive(closed, None, None)。新增 Layout 校验方法有默认实现，现有自定义布局无需新增方法；默认布局新增覆写及修饰委托。0.4 → 0.5 的 archive 参数迁移见 README.md。

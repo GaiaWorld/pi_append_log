@@ -82,7 +82,7 @@ async fn setup_new_owner_after_invalid_archive_attempt()
         .expect("build second owner")
         .storage;
     let error = second
-        .archive(foreign_closed)
+        .archive(foreign_closed, None, None)
         .await
         .expect_err("foreign closed handle accepted");
     assert_eq!(error.classify_error_kind(), ErrorKind::InvalidInput);
@@ -122,7 +122,7 @@ async fn foreign_closed_handle_is_rejected_by_new_owner() {
         .storage;
 
     let error = second
-        .archive(foreign_closed)
+        .archive(foreign_closed, None, None)
         .await
         .expect_err("foreign closed handle accepted");
 

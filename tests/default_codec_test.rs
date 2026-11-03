@@ -1,123 +1,82 @@
-use pi_append_log::format::{
-    BlockDecoder, BlockEncoder, DEFAULT_MAGIC_BYTES, DEFAULT_MAX_PAYLOAD_LEN, DEFAULT_VERSION,
-    DefaultBlockCodec,
-};
+//! AL-06：契约来自两份设计文档与冻结公共符号。
 
-// 使用独立实现计算 CRC32，用于验证生产 codec 的覆盖范围和结果，而不是复用被测代码。
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
+#[path = "support/default_codec_test_inner.rs"]
+mod default_codec_test_inner;
+
+/// 契约：AL-06 / design/append-log/design.md / DefaultBlockCodec
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+/// Scenario: default_codec_exposes_sixty_four_mebibyte_limit_and_external_limit
+/// Given 默认 codec 和自定义上限 1234 的 codec
+/// When 读取 Payload 上限
+/// Then 默认常量与实例均为 64 * 1024 * 1024，自定义实例为 1234
+#[test]
+fn default_codec_exposes_sixty_four_mebibyte_limit_and_external_limit() {
+    default_codec_test_inner::default_codec_exposes_sixty_four_mebibyte_limit_and_external_limit();
 }
 
+/// 契约：AL-06 / design/append-log/design.md / DefaultBlockCodec
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+/// Scenario: codec_encodes_the_frozen_v1_layout
+/// Given 上限 1024，序号 1，Flags 0，Payload abc
+/// When 编码 V1 块
+/// Then 双 BodyLen 为 19，全部字段及独立 CRC32 匹配冻结布局
 #[test]
-// 验证默认 codec 使用 4 MiB 上限，并确认调用方可以传入其他 Payload 上限。
-fn default_codec_exposes_four_mebibyte_limit_and_external_limit() {
-    assert_eq!(
-        DefaultBlockCodec::default().max_payload_len(),
-        DEFAULT_MAX_PAYLOAD_LEN
-    );
-    assert_eq!(DefaultBlockCodec::new(1234).max_payload_len(), 1234);
-}
-
-#[test]
-// 验证 V1 envelope 的每个字段、字段顺序、长度计算、Magic、Version、Payload 和 CRC32。
 fn codec_encodes_the_frozen_v1_layout() {
-    let codec = DefaultBlockCodec::new(1024);
-    let encoded = codec.encode(1, 0, b"abc").expect("encode must exist");
-
-    assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), 19);
-    assert_eq!(&encoded[4..8], &DEFAULT_MAGIC_BYTES);
-    assert_eq!(
-        u16::from_le_bytes(encoded[8..10].try_into().unwrap()),
-        DEFAULT_VERSION
-    );
-    assert_eq!(u16::from_le_bytes(encoded[10..12].try_into().unwrap()), 0);
-    assert_eq!(u64::from_le_bytes(encoded[12..20].try_into().unwrap()), 1);
-    assert_eq!(&encoded[20..23], b"abc");
-    assert_eq!(u32::from_le_bytes(encoded[23..27].try_into().unwrap()), 19);
-    assert_eq!(
-        u32::from_le_bytes(encoded[27..31].try_into().unwrap()),
-        crc32(&encoded[..27])
-    );
+    default_codec_test_inner::codec_encodes_the_frozen_v1_layout();
 }
 
+/// 契约：AL-06 / design/append-log/design.md / DefaultBlockCodec
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+/// Scenario: forward_and_backward_decoding_returns_a_borrowed_complete_block
+/// Given 序号 7，Flags 0，Payload payload 的块
+/// When 正向及反向解码
+/// Then 返回原完整块与 Payload，序号 7，Flags 0，长度不变
 #[test]
-// 验证正向和反向解析都返回借用输入的完整 block，并正确暴露 Payload、序号、Flags 和长度。
 fn forward_and_backward_decoding_returns_a_borrowed_complete_block() {
-    let codec = DefaultBlockCodec::default();
-    let encoded = codec.encode(7, 0, b"payload").expect("encode must exist");
-
-    let forward = codec
-        .decode_forward(&encoded)
-        .expect("forward decode must exist");
-    assert_eq!(forward.encoded(), encoded.as_slice());
-    assert_eq!(forward.payload(), b"payload");
-    assert_eq!(forward.block_seq(), 7);
-    assert_eq!(forward.flags(), 0);
-    assert_eq!(forward.encoded_len(), encoded.len());
-
-    let backward = codec
-        .decode_backward(&encoded)
-        .expect("backward decode must exist");
-    assert_eq!(backward.payload(), b"payload");
-    assert_eq!(backward.block_seq(), 7);
+    default_codec_test_inner::forward_and_backward_decoding_returns_a_borrowed_complete_block();
 }
 
+/// 契约：AL-06 / design/append-log/design.md / DefaultBlockCodec
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+/// Scenario: strict_decoding_rejects_invalid_fields_and_crc
+/// Given CRC 损坏块、零序号、Flags 1 或超默认上限 Payload
+/// When 解码损坏块或编码非法输入
+/// Then 每种非法输入均失败
 #[test]
-// 验证严格解析拒绝 CRC 损坏、零序号、未知 Flags 和超过配置上限的 Payload。
 fn strict_decoding_rejects_invalid_fields_and_crc() {
-    let codec = DefaultBlockCodec::default();
-    let encoded = codec.encode(1, 0, b"payload").expect("encode must exist");
-
-    let mut invalid_crc = encoded.clone();
-    invalid_crc[20] ^= 1;
-    assert!(codec.decode_forward(&invalid_crc).is_err());
-    assert!(codec.decode_backward(&invalid_crc).is_err());
-
-    assert!(codec.encode(0, 0, b"payload").is_err());
-    assert!(codec.encode(1, 1, b"payload").is_err());
-    assert!(
-        codec
-            .encode(1, 0, &vec![0; DEFAULT_MAX_PAYLOAD_LEN + 1])
-            .is_err()
-    );
+    default_codec_test_inner::strict_decoding_rejects_invalid_fields_and_crc();
 }
 
+/// 契约：AL-06 / design/append-log/design.md / DefaultBlockCodec
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+/// Scenario: tail_recovery_returns_the_last_complete_block_boundary
+/// Given 两个完整块后附加半写块和 garbage，另有空输入
+/// When 查找最后完整块边界
+/// Then 返回第二完整块末尾，空输入返回 None
 #[test]
-// 验证尾部恢复可以跳过半写 block 和垃圾，并返回最后一个完整 block 的结束偏移；空输入返回 None。
 fn tail_recovery_returns_the_last_complete_block_boundary() {
-    let codec = DefaultBlockCodec::default();
-    let first = codec.encode(1, 0, b"first").expect("encode must exist");
-    let second = codec.encode(2, 0, b"second").expect("encode must exist");
-    let mut stream = first.clone();
-    stream.extend_from_slice(&second);
-    let complete_len = stream.len();
-    stream.extend_from_slice(&second[..second.len() - 3]);
-    stream.extend_from_slice(b"garbage");
-
-    assert_eq!(
-        codec.find_last_complete(&stream).unwrap(),
-        Some(complete_len)
-    );
-    assert_eq!(codec.find_last_complete(&[]).unwrap(), None);
+    default_codec_test_inner::tail_recovery_returns_the_last_complete_block_boundary();
 }
 
+/// 契约：AL-06 / design/append-log/design.md / DefaultBlockCodec
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+/// Scenario: tail_recovery_does_not_treat_payload_magic_as_a_block_start
+/// Given Payload 为 prefix-pial-suffix 的块后附加 torn-tail
+/// When 查找最后完整块边界
+/// Then 返回原块末尾，不误认 Payload 内 Magic
 #[test]
-// 验证 Payload 内出现与 Magic 相同的字节时，尾部探测仍会回到真正的 block 起点并完成严格校验。
 fn tail_recovery_does_not_treat_payload_magic_as_a_block_start() {
-    let codec = DefaultBlockCodec::default();
-    let block = codec
-        .encode(1, 0, b"prefix-pial-suffix")
-        .expect("encode must exist");
-    let mut input = block.clone();
-    input.extend_from_slice(b"torn-tail");
-
-    assert_eq!(codec.find_last_complete(&input).unwrap(), Some(block.len()));
+    default_codec_test_inner::tail_recovery_does_not_treat_payload_magic_as_a_block_start();
 }

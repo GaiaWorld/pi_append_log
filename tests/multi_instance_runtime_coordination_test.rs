@@ -124,7 +124,7 @@ async fn one_arc_owner_remains_usable_after_serial_rotate() {
         .await
         .expect("append after rotate");
     shared
-        .archive(closed)
+        .archive(closed, None, None)
         .await
         .expect("archive own closed handle");
 }

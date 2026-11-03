@@ -109,7 +109,7 @@ async fn archive_files_are_ignored_after_restart() {
         .await
         .unwrap();
     let closed = result.storage.rotate().await.unwrap().unwrap();
-    result.storage.archive(closed).await.unwrap();
+    result.storage.archive(closed, None, None).await.unwrap();
     drop(result.storage);
 
     let mut recovery_visitor = Visitor::default();

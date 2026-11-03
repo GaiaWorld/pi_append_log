@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "pi_append_log"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-lock",
  "crc32fast",

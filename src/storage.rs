@@ -85,18 +85,53 @@ pub trait Layout: Send + Sync {
     /// 后端资源名称类型，例如文件路径、对象键或远端流名称。
     type Name: Clone + Send + Sync + 'static;
 
-    /// 返回指定身份的 segment 资源名称。
+    /// 校验 structure_id 是否在本布局可命名的身份域内；不生成名称、不执行 I/O。
+    /// 不支持的身份返回 ResourceExhausted；默认实现声明不额外限制身份域，保持自定义布局兼容。
+    /// 后端仍须检查自身身份范围，并在调用无 Result 命名函数前调用此能力；不得判断布局具体类型。
+    fn validate_structure_id(&self, _structure_id: &Self::StructureId) -> pi_result::Result<()> {
+        Ok(())
+    }
+
+    /// 返回指定身份的 segment 资源名称。structure_id 须已通过 validate_structure_id，
+    /// 并满足具体布局声明的合法身份前提；本函数不负责报告超界错误。
     fn segment_name(&self, structure_id: &Self::StructureId) -> Self::Name;
 
-    /// 返回指定身份的归档结构资源名称。
+    /// 返回指定身份的标准归档名称；structure_id 的合法性前提同 segment_name。
     fn archive_name(&self, structure_id: &Self::StructureId) -> Self::Name;
+
+    /// 根据 structure_id 和可选 prefix/suffix 生成归档目标。
+    /// 两者为 None 时必须与 archive_name 一致；显式空字符串不等同于 None。
+    /// prefix 是自带分隔符的字面前缀，suffix 是自带扩展名的字面后缀；不自动补任何字符。
+    /// 默认文件布局按 prefix.unwrap_or(空串) + 八位 ID + suffix.unwrap_or(".archive") 组合。
+    /// 例如 Some("checkpoint-"), None 生成 checkpoint-00000001.archive（ID 为 1）。
+    /// structure_id 须满足当前布局身份域；后端调用前须经 validate_structure_id 校验。
+    /// 拒绝 /、反斜杠、路径前缀及当前平台非法文件名；非法输入返回 InvalidInput。
+    /// 允许生成与 segment 同名的目标；生成名称不代表已执行归档。
+    /// parse_archive_name 只负责 Layout 自身的标准归档名，不要求解析任意修饰名。
+    /// 默认方法仅支持 None/None；任一显式修饰（包括 Some 空串）返回 Unsupported。
+    /// 自定义 Layout 需要显式修饰时必须覆写；DefaultFileLayout 已覆写并委托其配对芯。
+    fn archive_name_with_affixes(
+        &self,
+        structure_id: &Self::StructureId,
+        prefix: Option<&str>,
+        suffix: Option<&str>,
+    ) -> pi_result::Result<Self::Name> {
+        if prefix.is_none() && suffix.is_none() {
+            Ok(self.archive_name(structure_id))
+        } else {
+            Err(pi_result::error_stack::Report::new(
+                pi_result::ErrorKind::Unsupported,
+            ))
+        }
+    }
 
     /// 尝试从 segment 资源名称解析稳定身份。
     ///
     /// 名称不属于当前布局，或名称格式不合法时返回 None。
     fn parse_segment_name(&self, name: &Self::Name) -> Option<Self::StructureId>;
 
-    /// 尝试从归档结构资源名称解析稳定身份。
+    /// 尝试从 Layout 自身的标准归档结构资源名称解析稳定身份。
+    /// 不要求识别 archive_name_with_affixes 生成的任意修饰名。
     ///
     /// 名称不属于当前布局，或名称格式不合法时返回 None。
     fn parse_archive_name(&self, name: &Self::Name) -> Option<Self::StructureId>;
@@ -170,6 +205,9 @@ pub trait AppendLog: Send + Sync {
     /// 当前活动结构为空时，返回 `Ok(None)`，并保持当前空活动结构，避免产生空结构链。
     /// 此操作不归档已封闭结构；归档是独立的显式步骤。返回错误时，调用方不能假定轮转
     /// 一定已完成或一定未发生。
+    /// 文件后端先判断空结构；空结构即使 ID 已达上限也返回 None。非空且下一 ID 超过
+    /// 后端或 Layout 身份域时返回 ResourceExhausted，owner 保持可用，不创建超界资源。
+    /// 不增加取消保护，也不保证取消后 owner 自动失效。
     async fn rotate(&self) -> pi_result::Result<Option<Self::Closed>>;
 
     /// 归档指定的已封闭物理结构。
@@ -178,7 +216,20 @@ pub trait AppendLog: Send + Sync {
     /// 提供，且不能是当前活动结构。文件后端还会校验 owner 绑定；旧 owner 的句柄不能交给
     /// 重新 build 后的新 owner。归档时机由上层业务决定，例如多个日志都完成索引落地、B+ 树根快照发布或 LSM manifest 提交之后。
     /// 返回错误时，调用方不能假定归档是否完成。
-    async fn archive(&self, closed: Self::Closed) -> pi_result::Result<()>;
+    /// prefix 和 suffix 仅修饰 Layout 生成的归档名，不能改变稳定结构身份。
+    /// 同一次归档重试必须使用同一组修饰参数；None/None 保持默认名称。
+    /// 轮转成功后可立即调用；重启由 recovered_closed 提供新 owner 句柄再归档。
+    /// prefix 自带分隔符、suffix 自带扩展名，按字面组合，不自动补字符。
+    /// 文件后端在单 owner 且无旁路修改前提下，只保证同组参数重试，不搜索其他修饰目标。
+    /// 源目标同路径时：源存在则无操作成功，不改名，重启仍按 segment 恢复；不存在返回 NotFound。
+    /// 不同路径时：两者存在返回 Conflict；都不存在返回 NotFound；仅目标存在即成功，
+    /// 不增加身份元数据或内容比较；仅源存在才 rename。布局/I/O 错误传播。
+    async fn archive(
+        &self,
+        closed: Self::Closed,
+        prefix: Option<&str>,
+        suffix: Option<&str>,
+    ) -> pi_result::Result<()>;
 }
 
 /// 一次性 Builder 成功恢复后的结果。

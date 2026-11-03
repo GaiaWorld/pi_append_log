@@ -195,7 +195,7 @@ async fn archive_rejects_divergent_closed_and_archive_state_as_conflict() {
     let (_temp, log, closed, _closed_path, _archive_path, _original) =
         divergent_closed_and_archive_state().await;
 
-    let error = match log.archive(closed).await {
+    let error = match log.archive(closed, None, None).await {
         Ok(()) => panic!("coexisting same-id closed and archive must be rejected"),
         Err(error) => error,
     };
@@ -208,7 +208,7 @@ async fn archive_conflict_preserves_both_structures() {
     let (_temp, log, closed, closed_path, archive_path, original) =
         divergent_closed_and_archive_state().await;
 
-    let result = log.archive(closed).await;
+    let result = log.archive(closed, None, None).await;
     let closed_after = fs::read(&closed_path).expect("closed must remain after conflict");
     let archive_after = fs::read(&archive_path).expect("archive must remain after conflict");
 

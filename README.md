@@ -6,7 +6,61 @@
 
 本库只发出 `tracing` 事件；应用可通过 `pi_append_log::observability::init_observability` 初始化 `pi_logger` 日志 subscriber。
 
-接口契约、设计取舍及默认 V1 格式提案见 [追加日志技术设计提案](docs/append-log-design.md)。
+概念见 [concepts.md](design/append-log/concepts.md)，范围、设计取舍与源码入口见 [design.md](design/append-log/design.md)。具体接口契约与主流程位于源码壳。0.5.0 增加正反向零拷贝扫描、显式归档修饰和通用解码视图构造，并完善默认八位 ID 的边界检查。验证覆盖与限制见设计文档。
+
+## 安装与扫描
+
+```toml
+[dependencies]
+pi_append_log = "0.5"
+pi_result = "0.1"
+```
+
+扫描器只读取调用方提供的单段稳定字节，不打开文件，不复制 payload，也不建立块位置数组。
+
+```rust
+use pi_append_log::{BlockEncoder, DefaultBlockCodec, ReadOrder};
+use pi_append_log::scan::{BlockScanner, TailMode};
+
+fn main() -> pi_result::Result<()> {
+    let codec = DefaultBlockCodec::default();
+    let mut bytes = codec.encode(1, 0, b"first")?;
+    bytes.extend_from_slice(&codec.encode(2, 0, b"second")?);
+    let mut scanner = BlockScanner::new(
+        &codec, &bytes, ReadOrder::Backward, TailMode::Strict,
+    )?;
+    assert_eq!(scanner.boundary().valid_end, bytes.len());
+    while let Some(located) = scanner.next_block()? {
+        println!("{}: {}", located.offset, located.block.block_seq());
+    }
+    Ok(())
+}
+```
+
+- Strict 在构造时校验全部输入；RecoverActive 可舍弃损坏末块、半写或垃圾尾部，无完整块时有效长度为 0。保留前缀内损坏仍报错。
+- 正反遍历均返回原输入相对偏移和借用视图；失败不推进游标，耗尽后稳定返回 None。不检查跨块序号单调性。
+- mmap 等输入须由调用方保证借用期间字节稳定；扫描有效尾界不代表文件已截断或持久化。
+
+## 归档命名
+
+调用 archive(closed, prefix, suffix)，prefix 自带分隔符，suffix 自带扩展名，不自动补字符。默认文件布局示例：
+
+| prefix | suffix | ID 为 1 时的目标 |
+| --- | --- | --- |
+| None | None | 00000001.archive |
+| Some("checkpoint-") | None | checkpoint-00000001.archive |
+| None | Some(".bak") | 00000001.bak |
+| None | Some("") | 00000001 |
+
+拒绝斜杠、反斜杠、路径前缀及当前平台非法文件名。源目标同路径且源存在时无操作成功；文件名不变，重启仍参与 segment 恢复。不同路径不覆盖已有源和目标；只保证同组参数重试，不搜索其他修饰名。parse_archive_name 只解析 Layout 自身的标准归档名。
+
+## 0.4 -> 0.5 迁移说明
+
+- archive 从 archive(closed) 改为 archive(closed, None, None)，保留默认命名；需要修饰时显式传参。
+- Layout 新增带默认实现的 validate_structure_id；自定义布局现有实现仍兼容。默认 archive_name_with_affixes 对显式修饰返回 Unsupported，需要支持时覆写。
+- DefaultFileLayout 仅支持 ID 1..=99_999_999。非空结构耗尽后 rotate 返回 ResourceExhausted，owner 仍可追加；空结构仍返回 None。自定义布局与稳定 key 保留宽 ID 能力。
+- DecodedBlock::new 允许外部 decoder 构造借用视图，仅校验切片归属、非空 encoded 和非零序号；格式与 CRC 校验仍由 decoder 负责。
+- Codec 配置接受任意 usize，实际 payload 同时受配置与 V1 格式上限约束，默认上限为 64 MiB。不增加 rotate 取消保护，不保证父目录 create/rename 掉电耐久。
 
 ## 稳定结构 Key
 

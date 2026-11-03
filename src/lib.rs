@@ -15,6 +15,9 @@ pub mod file;
 
 pub mod storage;
 
+/// 正反向借用扫描与有效尾边界。
+pub mod scan;
+
 /// 应用侧日志 subscriber 初始化及配置接口。
 ///
 /// 本 crate 不会自动调用这些接口或修改全局 subscriber。

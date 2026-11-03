@@ -119,7 +119,7 @@ async fn custom_layout_keys_preserve_wide_ids_without_resource_names() {
     let closed = result.storage.rotate().await.unwrap().unwrap();
     assert_eq!(closed.structure_key(), "100000002");
     let retained = closed.clone();
-    result.storage.archive(closed).await.unwrap();
+    result.storage.archive(closed, None, None).await.unwrap();
     assert_eq!(retained.structure_key(), "100000002");
     assert!(temp.path.join("segment-100000002.archive").exists());
 }
@@ -196,7 +196,7 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
         .next()
         .expect("one recovered closed handle");
     let error = recovered_storage
-        .archive(closed)
+        .archive(closed, None, None)
         .await
         .expect_err("new owner must reject old owner's closed handle");
     assert_eq!(error.classify_error_kind(), ErrorKind::InvalidInput);
@@ -210,12 +210,12 @@ async fn file_log_recovers_tail_and_returns_unarchived_closed_handles() {
         .expect("invalid foreign handle must not invalidate recovered owner");
     let retained = recovered_closed.clone();
     recovered_storage
-        .archive(recovered_closed)
+        .archive(recovered_closed, None, None)
         .await
         .expect("archive recovered closed");
     assert_eq!(retained.structure_key(), "00000001");
     recovered_storage
-        .archive(retained)
+        .archive(retained, None, None)
         .await
         .expect("same owner idempotent archive");
     assert!(temp.path.join("00000001.archive").exists());

@@ -114,9 +114,9 @@ async fn returned_closed_handle_archives_exact_structure_and_rejects_other_names
         .expect("append before rotate");
     let closed = first.rotate().await.unwrap().expect("non-empty closed");
 
-    assert!(other.archive(closed.clone()).await.is_err());
+    assert!(other.archive(closed.clone(), None, None).await.is_err());
     first
-        .archive(closed)
+        .archive(closed, None, None)
         .await
         .expect("archive returned handle");
     assert!(first_temp.0.join("00000001.archive").exists());
@@ -142,8 +142,12 @@ async fn repeated_archive_of_same_closed_handle_is_idempotent() {
     .expect("append before rotate");
     let closed = log.rotate().await.unwrap().expect("non-empty closed");
 
-    log.archive(closed.clone()).await.expect("first archive");
-    log.archive(closed).await.expect("repeated archive");
+    log.archive(closed.clone(), None, None)
+        .await
+        .expect("first archive");
+    log.archive(closed, None, None)
+        .await
+        .expect("repeated archive");
     assert!(temp.0.join("00000001.archive").exists());
 }
 
