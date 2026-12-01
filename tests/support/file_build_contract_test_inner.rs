@@ -79,6 +79,92 @@ impl AppendLogVisitor for Visitor {
         }
     }
 }
+
+pub(super) async fn visit_empty_active() {
+    #[derive(Default)]
+    struct EmptyVisitor {
+        events: Vec<String>,
+        result: Option<Result<bool>>,
+        stop_on_block: bool,
+    }
+
+    impl AppendLogVisitor for EmptyVisitor {
+        fn visit(&mut self, bytes: &[u8], ctx: BlockVisitContext<'_>) -> Result<bool> {
+            assert_eq!(bytes, block(1));
+            self.events.push(format!("block:{}", ctx.structure_key));
+            Ok(self.stop_on_block)
+        }
+
+        fn visit_empty_active(&mut self, structure_key: &str) -> Result<bool> {
+            self.events.push(format!("empty:{structure_key}"));
+            self.result.take().unwrap_or(Ok(false))
+        }
+    }
+
+    let codec = DefaultBlockCodec::default();
+    let sandbox = Sandbox::new();
+    let root = sandbox.populated();
+    let active = root.join("00000003");
+    fs::write(root.join("00000001"), block(1)).unwrap();
+    fs::write(root.join("00000002"), []).unwrap();
+    for (order, expected) in [
+        (ReadOrder::Backward, ["empty:00000003", "block:00000001"]),
+        (ReadOrder::Forward, ["block:00000001", "empty:00000003"]),
+    ] {
+        fs::write(&active, &block(3)[..1]).unwrap();
+        let mut visitor = EmptyVisitor::default();
+        builder(&root)
+            .build(&codec, order, &mut visitor)
+            .await
+            .unwrap();
+        assert_eq!(visitor.events, expected);
+        assert_eq!(fs::metadata(&active).unwrap().len(), 0);
+    }
+
+    fs::write(&active, &block(3)[..1]).unwrap();
+    let mut visitor = EmptyVisitor {
+        stop_on_block: true,
+        ..Default::default()
+    };
+    builder(&root)
+        .build(&codec, ReadOrder::Forward, &mut visitor)
+        .await
+        .unwrap();
+    assert_eq!(visitor.events, ["block:00000001"]);
+    assert_eq!(fs::metadata(&active).unwrap().len(), 0);
+
+    fs::write(root.join("00000001"), damaged(1)).unwrap();
+    let mut visitor = EmptyVisitor {
+        result: Some(Ok(true)),
+        ..Default::default()
+    };
+    let built = builder(&root)
+        .build(&codec, ReadOrder::Backward, &mut visitor)
+        .await
+        .unwrap();
+    assert_eq!(visitor.events, ["empty:00000003"]);
+    assert_eq!(built.recovered_closed.len(), 2);
+    drop(built);
+
+    let mut visitor = EmptyVisitor {
+        result: Some(Err(ErrorKind::PermissionDenied.into())),
+        ..Default::default()
+    };
+    error_kind(
+        builder(&root)
+            .build(&codec, ReadOrder::Backward, &mut visitor)
+            .await,
+        ErrorKind::PermissionDenied,
+    );
+    assert_eq!(visitor.events, ["empty:00000003"]);
+
+    let mut visitor = EmptyVisitor::default();
+    builder(&sandbox.0.join("new-log"))
+        .build(&codec, ReadOrder::Backward, &mut visitor)
+        .await
+        .unwrap();
+    assert_eq!(visitor.events, ["empty:00000001"]);
+}
 #[derive(Clone, Debug)]
 enum Event {
     Validate(u64),
@@ -667,7 +753,7 @@ pub async fn visitor_stop_still_repairs_unvisited_active_tail() {
             &mut visitor,
         )
         .await
-        .expect("stop only delivery");
+        .expect("recover active after stopping history");
     assert_eq!(visitor.records.len(), 1);
     assert_eq!(visitor.records[0].0, block(1));
     assert_eq!(fs::read(&active).unwrap(), block(2));
@@ -680,28 +766,73 @@ pub async fn visitor_stop_still_repairs_unvisited_active_tail() {
         .unwrap();
     assert_eq!(fs::read(active).unwrap(), [block(2), block(4)].concat());
 }
-pub async fn visitor_stop_does_not_hide_remaining_corruption() {
-    for order in orders() {
+pub async fn visitor_stop_does_not_hide_active_corruption() {
+    let s = Sandbox::new();
+    let root = s.populated();
+    fs::write(root.join("00000001"), block(1)).unwrap();
+    fs::write(
+        root.join("00000003"),
+        [block(2), damaged(3), block(4)].concat(),
+    )
+    .unwrap();
+    let mut visitor = Visitor {
+        stop: true,
+        ..Visitor::default()
+    };
+    error_kind(
+        builder(&root)
+            .build(
+                &DefaultBlockCodec::default(),
+                ReadOrder::Forward,
+                &mut visitor,
+            )
+            .await,
+        ErrorKind::Corrupted,
+    );
+}
+pub async fn visitor_stop_skips_unread_closed_segments() {
+    for (order, empty_active, first_seq, damaged_id) in [
+        (ReadOrder::Forward, false, 1, 2),
+        (ReadOrder::Backward, false, 3, 1),
+        (ReadOrder::Backward, true, 2, 1),
+    ] {
         let s = Sandbox::new();
         let root = s.populated();
-        let (closed, active) = if order == ReadOrder::Forward {
-            (block(1), [block(2), damaged(3), block(4)].concat())
-        } else {
-            (damaged(1), block(4))
-        };
-        fs::write(root.join("00000001"), closed).unwrap();
-        fs::write(root.join("00000003"), active).unwrap();
+        for id in [1, 2] {
+            let source = if id == damaged_id {
+                damaged(id)
+            } else {
+                block(id)
+            };
+            fs::write(root.join(format!("{id:08}")), source).unwrap();
+        }
+        let active_path = root.join("00000003");
+        let active = if empty_active { Vec::new() } else { block(3) };
+        fs::write(&active_path, &active).unwrap();
         let mut visitor = Visitor {
             stop: true,
             ..Visitor::default()
         };
-        error_kind(
-            builder(&root)
-                .build(&DefaultBlockCodec::default(), order, &mut visitor)
-                .await,
-            ErrorKind::Corrupted,
+        let built = builder(&root)
+            .build(&DefaultBlockCodec::default(), order, &mut visitor)
+            .await
+            .expect("unread closed segments must not prevent recovery");
+        assert_eq!(visitor.records.len(), 1);
+        assert_eq!(visitor.records[0].0, block(first_seq));
+        assert_eq!(
+            built
+                .recovered_closed
+                .iter()
+                .map(ClosedStructure::structure_key)
+                .collect::<Vec<_>>(),
+            ["00000001", "00000002"],
         );
-        // 允许先校验所有结构再交付；失败 build 不保证 visitor 已被调用。
+        built
+            .storage
+            .append(block(4), AppendOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(active_path).unwrap(), [active, block(4)].concat());
     }
 }
 pub async fn visitor_error_aborts_build_with_original_kind() {

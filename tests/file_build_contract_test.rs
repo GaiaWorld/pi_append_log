@@ -233,13 +233,35 @@ async fn visitor_stop_still_repairs_unvisited_active_tail() {
 /// @api:src/file.rs（共享 trait：src/storage.rs）
 /// @impl:src/file_inner.rs
 /// @kind: contract
-/// Scenario Outline: visitor_stop_does_not_hide_remaining_corruption
-/// Given Forward 的 active 中间损坏或 Backward 的 closed 损坏，visitor 首次停止
+/// Scenario Outline: visitor_stop_does_not_hide_active_corruption
+/// Given Forward 的 active 中间损坏，visitor 在 closed 首次停止
 /// When build
-/// Then 返回 Corrupted，停止交付不跳过其余校验
+/// Then 返回 Corrupted，停止历史读取不跳过 active 校验
 #[tokio::test]
-async fn visitor_stop_does_not_hide_remaining_corruption() {
-    file_build_contract_test_inner::visitor_stop_does_not_hide_remaining_corruption().await;
+async fn visitor_stop_does_not_hide_active_corruption() {
+    file_build_contract_test_inner::visitor_stop_does_not_hide_active_corruption().await;
+}
+
+/// 契约：AL-03 / FileAppendLogBuilder::build
+/// @api:src/file.rs（共享 trait：src/storage.rs）
+/// @impl:src/file_inner.rs
+/// @kind: contract
+/// Scenario Outline: visitor_stop_skips_unread_closed_segments
+/// Given 有损坏的关闭段排在停止点之后，活动段可用或为空
+/// When visitor 首次成功停止
+/// Then 跳过未读关闭段，返回已发现句柄及可追加的 owner
+#[tokio::test]
+async fn visitor_stop_skips_unread_closed_segments() {
+    file_build_contract_test_inner::visitor_stop_skips_unread_closed_segments().await;
+}
+
+/// 契约：AL-03 / AppendLogVisitor::visit_empty_active / FileAppendLogBuilder::build
+/// Given 空活动段或可截断到空的活动段，以及含数据和空的关闭段
+/// When 按正序或倒序 build，或 visitor 在空活动段通知时停止或报错
+/// Then 只按顺序通知活动段为空，且尊重停止或错误返回
+#[tokio::test]
+async fn visit_empty_active() {
+    file_build_contract_test_inner::visit_empty_active().await;
 }
 
 /// 契约：AL-03 / Layout::validate_structure_id / FileAppendLogBuilder::build

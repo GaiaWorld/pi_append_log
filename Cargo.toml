@@ -1,6 +1,6 @@
 [package]
 name = "pi_append_log"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Storage-agnostic append-only block log traits, codec, layout, and file backend"
 license = "MIT"
@@ -11,15 +11,15 @@ keywords = ["append-log", "storage", "persistence", "wal"]
 categories = ["data-structures", "filesystem"]
 
 [dependencies]
-async-lock = "3"
-crc32fast = "1"
+async-lock = "3.5"
+crc32fast = "1.5"
 futures-core = "0.3"
-pi_async_fs = "0.1"
-pi_result = "0.1"
-pi_logger = "0.9"
+pi_async_fs = "0.1.5"
+pi_result = "0.2"
+pi_logger = "0.11"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
 
 [lints.clippy]
 drop_non_drop = "allow"

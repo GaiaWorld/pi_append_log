@@ -13,7 +13,8 @@
 
 ## 已确认的可观察要求
 
-- build 消耗 Builder，在独占 root 下完成发现、校验、活动尾部恢复和必要刷新，再返回 storage 与新 owner 的 recovered_closed。visitor 提前停止只停止交付，不停止剩余恢复；visitor 错误使 build 失败。
+- build 消耗 Builder，在独占 root 下完成发现、已读段校验、活动尾部恢复和必要刷新，再返回 storage 与新 owner 的 recovered_closed。visitor 返回 Ok(true) 后，不再读取尚未读取的关闭段，也不再回调；即使正序提前停止，仍完成活动段恢复。未读关闭段仍返回句柄，但未校验内容。visitor 错误使 build 失败。
+- 若恢复后的活动段没有完整块且 visitor 尚未停止，按该段的遍历位置调用一次 visit_empty_active；倒序时它先于关闭段回调。默认继续读取。关闭段没有空段通知。
 - 最大 segment ID 为 active，较小 ID 为 closed，允许缺号；archive 不参与正常恢复或新 ID 分配。closed 损坏失败；active 可丢弃损坏末块、半写与垃圾尾部，保留前缀须严格校验。
 - append 接受完整非空块；append_stream 将非空 chunk 作为一个逻辑块串行写入，不自动轮转。成功返回完成时活动文件字节数。
 - 底层追加开始后的错误或取消保留前缀、不回滚，仅使当前 owner 失效；后台脱离写缓冲继续持有操作锁直到结束。无效 owner 必须重新 build。
@@ -41,7 +42,7 @@ AL-01～AL-06 已完成，dev-impl 状态为 FLOW_COMPLETE；已确认契约保�
 
 - 通用解码视图：DecodedBlock::new 已实现 encoded 非空、payload 实际子切片归属（含空子切片边界）和非零序号检查，flags 原样保留，不强加 V1 或 CRC。tests/decoded_block_test.rs 覆盖非 V1 外部 decoder、无复制借用、非法输入及边界。
 - 扫描：scan_inner 已实现构造时全量验证有效前缀、正反向零拷贝遍历和有效边界。tests/block_scanner_test.rs 覆盖顺序/偏移、借用地址、空输入、损坏末块/半写/垃圾、中间损坏、非单调序号、稳定耗尽，以及故障 decoder 下失败不推进。
-- 文件 build 与布局：已实现默认八位身份域、后端正 i64 范围和命名前 Layout 校验、直属路径校验、发现与活动尾部恢复；visitor 停止后仍完成恢复。tests/file_build_contract_test.rs 及恢复测试覆盖相关契约，自定义宽 ID 行为保留。
+- 文件 build 与布局：默认八位身份域、后端正 i64 范围和命名前 Layout 校验、直属路径校验、发现与活动尾部恢复；visitor 停止后跳过未读关闭段，仍完成活动段恢复。tests/file_build_contract_test.rs 及恢复测试覆盖相关契约，自定义宽 ID 行为保留。
 - 轮转：已实现刷新、空结构优先、非空下一 ID 校验、独占创建与刷新后发布。tests/file_rotate_contract_test.rs 覆盖身份耗尽后 owner 可用、不生成九位默认文件、精确旧身份和共享 owner 串行化。
 - 归档：DefaultFileLayout 已实现字面修饰、缺省/显式空与非法名校验；自定义 Layout 的默认行为仍是 None/None 使用标准名，显式修饰返回 Unsupported，需支持时覆写。archive 已实现 owner 校验、同路径无操作、不同路径存在性矩阵和同组参数重试。tests/file_archive_contract_test.rs 覆盖这些行为及重启后的新 owner 句柄。
 - 既有交接项已落实：tests/append_stream_test.rs 的首 chunk 前取消场景只 build 一次并复用同一 Arc owner，验证取消后仍可追加及精确字节；tests/default_codec_test.rs 的默认上限名称与说明已统一为 64 MiB。追加、恢复、冲突、取消和共享 owner 并发测试全部通过。

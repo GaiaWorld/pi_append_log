@@ -8,6 +8,12 @@
 
 概念见 [concepts.md](design/append-log/concepts.md)，范围、设计取舍与源码入口见 [design.md](design/append-log/design.md)。具体接口契约与主流程位于源码壳。0.5.0 增加正反向零拷贝扫描、显式归档修饰和通用解码视图构造，并完善默认八位 ID 的边界检查。验证覆盖与限制见设计文档。
 
+## 0.5.1 更新说明
+
+- Builder 提前停止后跳过未读关闭段，仍完成活动段恢复。
+- 空活动段通过独立的 `visit_empty_active` 通知，已有 visitor 可沿用默认行为。
+- 文件后端依赖 `pi_async_fs 0.1.5`。实现公开 trait 或显式使用本库错误类型的调用方应使用 `pi_result 0.2`。
+
 ## 安装与扫描
 
 ```toml
@@ -67,6 +73,10 @@ fn main() -> pi_result::Result<()> {
 `AppendLog::Closed` 实现公开的 `ClosedStructure` trait，通过 `structure_key()` 返回借用句柄的 `&str`，用于关联 checkpoint、索引或 manifest 元数据。文件后端统一按 `u64` 结构 ID 生成至少八位十进制 key（例如 `00000001`）；自定义 Layout 的路径命名不影响 key，宽于八位的 ID 保留完整数字，不截断。key 不含 root、owner 或 `.archive`，在同一逻辑日志范围内唯一，owner 重建和归档后保持不变。不同 root 或删除重建不保证唯一，外部应使用 `(log_identity, key)`。
 
 `AppendLogVisitor::visit` 的 `BlockVisitContext<'_>` 同时提供 `structure_key: &str` 和物理首尾边界。Forward/Backward 以及 active/closed 使用同一 key 规范；context 中的 key 只保证在本次调用期间有效，需要长期保存时应复制。active 有 key，但不是可归档的 Closed。字符串不能构造 `FileClosed` 或授权归档；archive 仍要求同一 owner 的句柄，重建后应使用本次 build 的 `recovered_closed`，即使旧句柄 key 相同也会被拒绝。
+
+如果活动段新建为空、原先为空或恢复后被截断为空，Builder 会在该段的遍历位置调用一次 `AppendLogVisitor::visit_empty_active(structure_key)`；Backward 下先于关闭段的回调。默认返回 `Ok(false)` 继续读取，现有 visitor 无需实现该方法。空关闭段没有此通知，普通 `visit` 只接收真实的完整块。
+
+任一 visitor 回调返回 `Ok(true)` 表示成功中断历史读取：不再回调，也不再打开尚未读取的关闭段。当前段已完整读取并校验；若活动段还未读取，Builder 仍会校验它并修复可截断的尾部。成功返回的 `recovered_closed` 包含已发现但未读取的关闭段句柄，不证明其内容已校验。回调返回错误则使 build 失败。
 
 `log_identity` 由调用方持久维护：同一逻辑日志的 owner 重建应沿用它，不同日志或删除后重新创建的日志应使用不同值。它不是 owner token，也不是库自动生成的 root 身份。`ClosedStructure` 的借用绑定句柄生命周期，与 visitor 的单次调用借用不同；需要脱离句柄保存时同样应复制 key。`Debug` 仅用于诊断，不是持久身份或序列化协议。
 

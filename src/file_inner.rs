@@ -323,13 +323,21 @@ where
                 structure_count - position - 1
             };
             let id = structures[structure_index];
-            validate_layout_paths_for_id(&this.root, &this.layout, id)?;
             let is_active = id == active_id;
+            // 停止历史读取不影响取得可写 owner 所必需的活动段恢复。
+            if stopped && !is_active {
+                continue;
+            }
+            validate_layout_paths_for_id(&this.root, &this.layout, id)?;
             let path = this.layout.segment_name(&id);
             let bytes = read_structure(&this.namespace, &path, decoder, is_active).await?;
             if !stopped {
                 let key = structure_key(id);
-                stopped = visit_structure(&bytes, &key, decoder, order, visitor)?;
+                stopped = if is_active && bytes.is_empty() {
+                    visitor.visit_empty_active(&key)?
+                } else {
+                    visit_structure(&bytes, &key, decoder, order, visitor)?
+                };
             }
         }
 

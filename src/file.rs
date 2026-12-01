@@ -196,7 +196,9 @@ where
 {
     type Storage = FileAppendLog<L>;
 
-    /// 消耗 self 完成独占恢复；decoder 严格校验，order 决定交付方向，visitor 可提前停止交付。
+    /// 消耗 self 完成独占恢复；decoder 严格校验已读取的段，order 决定读取及交付方向。
+    /// 活动段恢复后为空且 visitor 尚未停止时，调用一次 `AppendLogVisitor::visit_empty_active`。
+    /// visitor 成功停止后，跳过尚未读取的关闭段；仍完成活动段恢复，不再回调 visitor。
     /// root 必须绝对且全生命周期独占；成功返回新 owner 与 recovered_closed。
     /// I/O、布局、解码或 visitor 错误直接传播；失败可能已创建或截断文件，不返回 storage。
     async fn build<D, V>(
@@ -211,7 +213,7 @@ where
     {
         // 设计已确认（不表示实现已验证）：经后端/Layout 身份域能力校验后才命名，校验直属路径 → 创建目录并发现 segment；
         // 无 active 时创建并刷新；按 order 恢复各结构（仅 active 可截尾）；
-        // visitor 停止后仍恢复其余结构；全部完成才构造 owner 与可写实例。
+        // visitor 停止后跳过未读关闭段，仍完成活动段恢复；之后构造 owner 与可写实例。
         file_inner::build(self, decoder, order, visitor).await
     }
 }

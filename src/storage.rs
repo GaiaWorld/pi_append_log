@@ -47,10 +47,19 @@ pub trait AppendLogVisitor {
     /// `context.is_first_in_structure` 表示当前 block 是所属物理结构的第一个 block；
     /// `context.is_last_in_structure` 表示当前 block 是所属物理结构的最后一个 block。
     ///
-    /// 返回 `Ok(false)` 表示继续读取；返回 `Ok(true)` 表示提前停止初始历史读取，但
-    /// Builder 仍须完成初始化并返回 storage；返回 `Err(_)` 表示中止 build 并将错误
-    /// 返回给调用方。
+    /// 返回 `Ok(false)` 表示继续读取；返回 `Ok(true)` 表示成功停止历史读取：不再回调
+    /// visitor，也不再读取尚未开始读取的关闭结构。Builder 仍须完成活动结构的必要恢复，
+    /// 才能返回可追加的 storage。返回 `Err(_)` 则使 build 失败，并将错误返回给调用方。
     fn visit(&mut self, block: &[u8], context: BlockVisitContext<'_>) -> pi_result::Result<bool>;
+
+    /// 通知 visitor：活动结构恢复完成，但没有任何完整块。
+    ///
+    /// 结构创建时为空、原先为空或截断后为空均适用；关闭结构不触发此回调。
+    /// `structure_key` 使用与 `visit` 相同的稳定 key，只在本次调用期间有效。
+    /// 返回值语义与 `visit` 相同；默认继续读取，不向 `visit` 传递虚构数据块。
+    fn visit_empty_active(&mut self, _structure_key: &str) -> pi_result::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// 描述历史数据块在物理结构边界上的访问上下文。
@@ -240,7 +249,7 @@ where
     /// 已完成恢复并可继续追加的存储实例。
     pub storage: S,
 
-    /// 重启时发现的已封闭但尚未归档的结构句柄。
+    /// 重启时发现的已封闭但尚未归档的结构句柄；不证明各结构的内容已经读取或校验。
     ///
     /// 上层根据自身 checkpoint、快照或 manifest 状态决定何时逐个调用 archive。
     pub recovered_closed: Vec<S::Closed>,
@@ -260,12 +269,14 @@ pub trait AppendLogBuilder: Send {
 
     /// 使用 `decoder` 按照 `order` 读取已提交历史、调用 `visitor`，并完成存储初始化。
     ///
-    /// Builder 必须使用严格 decoder 校验所有被访问的完整 block。未归档已封闭结构参与
-    /// 恢复；归档结构不参与正常恢复。活动结构仅在文件尾部存在连续半写或垃圾字节时，
-    /// 才可以由 Builder 截断到最后一个完整、连续且校验通过的 block 边界。中间损坏或
-    /// 已封闭结构的任何损坏都必须返回错误。截断及必要持久化完成后才能返回 storage。
-    /// Visitor 返回 `Ok(true)` 时停止继续交付历史，但不会取消剩余初始化。成功结果包含
-    /// storage 和重启时恢复的已封闭结构句柄。
+    /// Builder 必须使用严格 decoder 校验已读取的结构。归档结构不参与正常恢复。
+    /// 活动结构仅在文件尾部存在连续半写或垃圾字节时才允许截断到已校验的连续完整边界；
+    /// 活动结构保留前缀损坏、或已读取的关闭结构损坏，都须返回错误。
+    /// 如果恢复后的活动结构没有完整块，且 visitor 尚未停止，则在该结构的遍历位置调用
+    /// 一次 `AppendLogVisitor::visit_empty_active`；倒序时先于关闭结构的任何回调。
+    /// Visitor 返回 `Ok(true)` 后停止历史读取，跳过尚未读取的关闭结构；活动结构即使
+    /// 尚未读取也须完成校验、必要截断及持久化，期间不再回调 visitor。成功结果包含
+    /// storage 和所有已发现的未归档关闭结构句柄，包含被跳过的结构。
     async fn build<D, V>(
         self,
         decoder: &D,
