@@ -337,9 +337,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.1"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8498c871161e1742aaa9d52551b2d6ebdd4c3d45a3be423e3728f33b955be550"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "pi_append_log"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-lock",
  "crc32fast",
@@ -1251,9 +1251,9 @@ dependencies = [
 
 [[package]]
 name = "pi_async_fs"
-version = "0.1.5"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbe746bc4936d8934f4a976e7dfeff3b5e46a2c17895bc6829bc66fe9c6742f4"
+checksum = "88a8c5b984f8e5435c3e3f1779102c2babe5ab2a78cb082b881b3bf912d08df7"
 dependencies = [
  "async-fs",
  "async-global-executor",

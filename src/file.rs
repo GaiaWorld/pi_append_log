@@ -190,6 +190,23 @@ pub struct FileAppendLog<L> {
     namespace: LocalFileNamespace,
 }
 
+impl<L> FileAppendLog<L>
+where
+    L: Layout<StructureId = u64, Name = PathBuf>,
+{
+    /// 返回当前已发布活动段的路径快照。
+    ///
+    /// 不获取操作锁，不执行文件 I/O，也不检查文件是否存在。并发轮转时可能返回
+    /// 旧路径；返回的路径不保证继续指向活动段，也不提供读取或写入授权。
+    ///
+    /// # Errors
+    ///
+    /// owner 已失效时返回 InvalidState；布局校验错误原样返回，非法路径返回 InvalidInput。
+    pub fn active_path(&self) -> pi_result::Result<PathBuf> {
+        self.active_path_impl()
+    }
+}
+
 impl<L> AppendLogBuilder for FileAppendLogBuilder<L>
 where
     L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,

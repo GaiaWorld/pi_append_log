@@ -1,6 +1,6 @@
 [package]
 name = "pi_append_log"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "Storage-agnostic append-only block log traits, codec, layout, and file backend"
 license = "MIT"

@@ -171,7 +171,29 @@ pub async fn conflicting_next_file_is_not_overwritten_by_failed_rotate() {
         result.is_err(),
         "exclusive creation must reject an existing next file"
     );
+    assert_eq!(
+        log.active_path().unwrap_err().classify_error_kind(),
+        ErrorKind::InvalidState
+    );
     assert_eq!(entries(&s.0), vec![current, next]);
+}
+
+pub async fn active_path_snapshots_follow_published_rotation() {
+    let s = Sandbox::new();
+    let layout = Probe::new(&s.0, None);
+    let log = build(&s.0, layout).await;
+    let original = log.active_path().unwrap();
+    assert_eq!(original, s.0.join("seg-1"));
+    assert!(log.rotate().await.unwrap().is_none());
+    assert_eq!(log.active_path().unwrap(), original);
+
+    log.append(block(1), AppendOptions::default())
+        .await
+        .unwrap();
+    let closed = log.rotate().await.unwrap().expect("nonempty");
+    assert_eq!(closed.structure_key(), "00000001");
+    assert_eq!(log.active_path().unwrap(), s.0.join("seg-2"));
+    assert_eq!(original, s.0.join("seg-1"));
 }
 
 pub async fn empty_rotate_precedes_next_identity_checks() {

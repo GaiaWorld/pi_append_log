@@ -840,7 +840,7 @@ impl<L> FileAppendLog<L> {
         }
     }
 
-    fn active_path(&self) -> pi_result::Result<PathBuf>
+    pub(super) fn active_path_impl(&self) -> pi_result::Result<PathBuf>
     where
         L: Layout<StructureId = u64, Name = PathBuf>,
     {

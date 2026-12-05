@@ -8,6 +8,11 @@
 
 概念见 [concepts.md](design/append-log/concepts.md)，范围、设计取舍与源码入口见 [design.md](design/append-log/design.md)。具体接口契约与主流程位于源码壳。0.5.0 增加正反向零拷贝扫描、显式归档修饰和通用解码视图构造，并完善默认八位 ID 的边界检查。验证覆盖与限制见设计文档。
 
+## 0.5.2 更新说明
+
+- 文件后端新增 `FileAppendLog::active_path()`。它同步返回已发布活动段的路径快照，不执行文件 I/O；并发轮转时可能返回旧路径。通用 trait 和 `rotate()` 的返回值不变。
+- 发布锁文件更新 `pi_async_fs` 至 `0.1.8`、`crc32fast` 至 `1.5.6`。
+
 ## 0.5.1 更新说明
 
 - Builder 提前停止后跳过未读关闭段，仍完成活动段恢复。
@@ -19,7 +24,7 @@
 ```toml
 [dependencies]
 pi_append_log = "0.5"
-pi_result = "0.1"
+pi_result = "0.2"
 ```
 
 扫描器只读取调用方提供的单段稳定字节，不打开文件，不复制 payload，也不建立块位置数组。

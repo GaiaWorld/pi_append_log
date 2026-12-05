@@ -18,6 +18,12 @@ async fn conflicting_next_file_is_not_overwritten_by_failed_rotate() {
 #[path = "support/file_rotate_contract_test_inner.rs"]
 mod file_rotate_contract_test_inner;
 
+/// A path snapshot does not change when the owner publishes the next active segment.
+#[tokio::test]
+async fn active_path_snapshots_follow_published_rotation() {
+    file_rotate_contract_test_inner::active_path_snapshots_follow_published_rotation().await;
+}
+
 /// 契约：AL-04 / src/file.rs::FileAppendLog::rotate / src/storage.rs::AppendLog
 /// @api:src/file.rs
 /// @impl:src/file_inner.rs
