@@ -167,6 +167,34 @@ impl<L> FileAppendLogBuilder<L> {
             namespace: LocalFileNamespace::new(),
         }
     }
+
+    /// 使用只读映射恢复文件日志，不把整段复制到堆，也不保存逐块位置数组。
+    /// decoder 校验日志块，order 决定读取与交付方向；visitor 提前停止只终止交付，
+    /// 活动段仍会恢复。活动段先校验、解除映射、截断并刷新，再交付保留的块。
+    /// 恢复错误直接返回，不会回退到整段缓冲读取；返回的日志不持有映射。
+    ///
+    /// # Safety
+    ///
+    /// 从调用开始到所有映射和取消后的底层清理结束，调用方必须独占日志及底层文件。
+    /// 除本次恢复外，任何进程、句柄、路径别名以及 decoder 和 visitor 都不得修改、
+    /// 截断、替换或以其他方式破坏映射文件的身份和内容。仅丢弃 Future 不保证后台
+    /// 清理完成；取消后也必须继续保证独占，直到能确认清理已经完成。
+    #[allow(unsafe_code)]
+    pub async unsafe fn build_mmap<D, V>(
+        self,
+        decoder: &D,
+        order: ReadOrder,
+        visitor: &mut V,
+    ) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone,
+        D: BlockDecoder,
+        V: AppendLogVisitor + Send,
+    {
+        // SAFETY: The caller of this entry point guarantees the mapping lifetime contract.
+        let access = unsafe { file_inner::ExclusiveMmap::new() };
+        file_inner::build(self, decoder, order, visitor, Some(access)).await
+    }
 }
 
 /// 文件追加日志的运行期实现。
@@ -231,7 +259,7 @@ where
         // 设计已确认（不表示实现已验证）：经后端/Layout 身份域能力校验后才命名，校验直属路径 → 创建目录并发现 segment；
         // 无 active 时创建并刷新；按 order 恢复各结构（仅 active 可截尾）；
         // visitor 停止后跳过未读关闭段，仍完成活动段恢复；之后构造 owner 与可写实例。
-        file_inner::build(self, decoder, order, visitor).await
+        file_inner::build(self, decoder, order, visitor, None).await
     }
 }
 

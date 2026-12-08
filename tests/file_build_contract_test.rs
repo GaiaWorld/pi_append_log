@@ -4,6 +4,24 @@
 #[path = "support/file_build_contract_test_inner.rs"]
 mod file_build_contract_test_inner;
 
+#[tokio::test]
+async fn recovery_does_not_truncate_valid_tail_above_configured_limit() {
+    file_build_contract_test_inner::recovery_does_not_truncate_valid_tail_above_configured_limit()
+        .await;
+}
+
+#[tokio::test]
+async fn mmap_recovers_large_blocks_and_repairs_tail_before_delivery() {
+    file_build_contract_test_inner::mmap_recovers_large_blocks_and_repairs_tail_before_delivery()
+        .await;
+}
+
+#[tokio::test]
+async fn mmap_checks_corruption_and_repairs_active_after_visitor_stop() {
+    file_build_contract_test_inner::mmap_checks_corruption_and_repairs_active_after_visitor_stop()
+        .await;
+}
+
 /// 契约：AL-03 / FileAppendLogBuilder::build / Layout::validate_structure_id
 /// @api:src/file.rs（共享 trait：src/storage.rs）
 /// @impl:src/file_inner.rs

@@ -54,7 +54,11 @@ pub(super) fn encode(
     let encoded_len = body_len
         .checked_add(12)
         .ok_or_else(|| invalid_input("encoded length overflow"))?;
-    let mut encoded = Vec::with_capacity(encoded_len);
+    let mut encoded = Vec::new();
+    encoded.try_reserve_exact(encoded_len).map_err(|err| {
+        pi_result::error_stack::Report::new(pi_result::ErrorKind::ResourceExhausted)
+            .attach(err.to_string())
+    })?;
     encoded.extend_from_slice(&body_len_u32.to_le_bytes());
     encoded.extend_from_slice(&DEFAULT_MAGIC_BYTES);
     encoded.extend_from_slice(&DEFAULT_VERSION.to_le_bytes());
@@ -97,10 +101,7 @@ pub(super) fn decode_backward<'a>(
     decode_exact(codec.max_payload_len, &input[input.len() - encoded_len..])
 }
 
-pub(super) fn find_last_complete(
-    codec: &DefaultBlockCodec,
-    input: &[u8],
-) -> pi_result::Result<Option<usize>> {
+pub(super) fn find_last_complete(input: &[u8]) -> pi_result::Result<Option<usize>> {
     if input.len() < DEFAULT_ENCODED_FIXED_LEN {
         return Ok(None);
     }
@@ -130,7 +131,7 @@ pub(super) fn find_last_complete(
             continue;
         };
         if candidate_end <= input.len()
-            && decode_exact(codec.max_payload_len, &input[prefix_start..candidate_end]).is_ok()
+            && decode_exact(DEFAULT_MAX_PAYLOAD_LEN, &input[prefix_start..candidate_end]).is_ok()
         {
             return Ok(Some(candidate_end));
         }

@@ -23,10 +23,12 @@
 - 归档 prefix/suffix 按字面组合；默认 prefix 为空串、suffix 为 .archive，Some 空串覆盖默认。Some("checkpoint-"), None 对 ID 1 得 checkpoint-00000001.archive。拒绝 /、反斜杠、路径前缀和当前平台非法文件名。parse_archive_name 只解析自身标准归档名，不要求解析任意修饰名。
 - archive 校验 owner 与非 active 身份。同源目标时源存在则无操作成功，不改名，重启仍作为 segment 恢复；不存在返回 NotFound。不同路径两者存在返回 Conflict，都不存在返回 NotFound，仅目标存在即成功，仅源存在才 rename。单 owner 且无旁路修改前提下，只保证同组参数重试，不搜索其他修饰目标，不新增身份元数据或内容比较；重启使用 recovered_closed 的新 owner 句柄与同组参数。
 - scanner 面向单段稳定 &[u8]，借用输入正反扫描、零拷贝，不执行文件 I/O 或截断 mmap。构造全量验证有效连续前缀，不检查跨块序号。Strict 全段有效；RecoverActive 可丢弃损坏末块/半写/垃圾，无完整块 valid_end=0，保留前缀损坏必须失败。next 失败不推进，耗尽稳定，不建立位置数组。具体契约见 src/scan.rs。
-- codec 配置接受任意 usize；实际 Payload 同时受配置上限与 V1 u32 BodyLen 范围限制，完整编码长度还须可表示为 usize。跨块序号单调性由上层负责。
+- codec 配置接受任意 usize；编码和严格解码执行配置上限，尾界探测只按 V1 格式及 CRC 校验。恢复时，合法但超过配置上限的块会在保留前缀的严格校验中报错，不触发截断。V1 u32 BodyLen 与平台长度限制不变。跨块序号单调性由上层负责。
 - durable 默认 true；文件数据和元数据刷新不证明父目录 create/rename 掉电耐久。错误结果可能不确定，不能盲目重试。
 
 ## 技术路径与边界
+
+文件后端提供显式 unsafe FileAppendLogBuilder::build_mmap。普通安全 build 保留整段缓冲读取。映射入口将独占义务集中在调用方，映射使用 pi_async_fs 的只读接口；仅借用映射运行 BlockScanner，不建立块位置数组，不在失败时回退整段堆读取。截断只在解除映射后执行，回调只在修复完成后执行。取消时底层映射清理可能继续，清理结束前不得释放独占保障。
 
 原生 async trait 与泛型静态分发，不引入 BoxFuture 或异步 trait 宏；不以 trait object 为当前目标。文件实现基于 pi_async_fs 的 LocalFileNamespace 与 FileIo，不绑定运行时；现有集成测试由 Tokio 驱动。
 
@@ -34,7 +36,7 @@
 
 芯与芯零依赖。文件恢复经 BlockDecoder 壳使用格式能力；扫描也仅依赖公开 decoder 与独立共享定义。每个芯是配对壳的私有子模块，配对函数使用委托所需的 pub(super)，私有表示不穿越公共边界。
 
-V1 字节布局、CRC 覆盖和长度上限见 src/format.rs；默认 Payload 上限为 64 MiB、Flags 为零、Magic 为 pial。版本变化显式选择 decoder；不在同一 Version 内临时扩展固定头。压缩、加密、远端幂等和对象发布协议不属于本次范围。
+V1 字节布局、CRC 覆盖和长度上限见 src/format.rs；默认 codec 不额外限制 Payload，Flags 为零、Magic 为 pial。版本变化显式选择 decoder；不在同一 Version 内临时扩展固定头。压缩、加密、远端幂等和对象发布协议不属于本次范围。
 
 ## 实现与验证现状
 
@@ -45,7 +47,7 @@ AL-01～AL-06 已完成，dev-impl 状态为 FLOW_COMPLETE；已确认契约保�
 - 文件 build 与布局：默认八位身份域、后端正 i64 范围和命名前 Layout 校验、直属路径校验、发现与活动尾部恢复；visitor 停止后跳过未读关闭段，仍完成活动段恢复。tests/file_build_contract_test.rs 及恢复测试覆盖相关契约，自定义宽 ID 行为保留。
 - 轮转：已实现刷新、空结构优先、非空下一 ID 校验、独占创建与刷新后发布。tests/file_rotate_contract_test.rs 覆盖身份耗尽后 owner 可用、不生成九位默认文件、精确旧身份和共享 owner 串行化。
 - 归档：DefaultFileLayout 已实现字面修饰、缺省/显式空与非法名校验；自定义 Layout 的默认行为仍是 None/None 使用标准名，显式修饰返回 Unsupported，需支持时覆写。archive 已实现 owner 校验、同路径无操作、不同路径存在性矩阵和同组参数重试。tests/file_archive_contract_test.rs 覆盖这些行为及重启后的新 owner 句柄。
-- 既有交接项已落实：tests/append_stream_test.rs 的首 chunk 前取消场景只 build 一次并复用同一 Arc owner，验证取消后仍可追加及精确字节；tests/default_codec_test.rs 的默认上限名称与说明已统一为 64 MiB。追加、恢复、冲突、取消和共享 owner 并发测试全部通过。
+- 既有交接项已落实：tests/append_stream_test.rs 的首 chunk 前取消场景只 build 一次并复用同一 Arc owner，验证取消后仍可追加及精确字节；tests/default_codec_test.rs 覆盖默认接受超过 64 MiB 的块，以及显式上限仍有效。追加、恢复、冲突、取消和共享 owner 并发测试全部通过。
 
 最终实际验证：cargo fmt --check、cargo check --all-targets --offline -j1 --quiet、cargo test --offline -j1 --quiet 全部通过；117 个集成测试 0 失败，单元测试与文档测试各 0 个。
 

@@ -43,13 +43,13 @@ pub const DEFAULT_BODY_FIXED_LEN: usize = 16;
 /// 该值包含前置 BodyLen、固定 Body、后置 BodyLen 和 CRC32。
 pub const DEFAULT_ENCODED_FIXED_LEN: usize = 28;
 
-/// 默认 DefaultBlockCodec 使用的最大 Payload 字节数，即 64 MiB。
-pub const DEFAULT_MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+/// 默认 codec 的配置上限；不额外限制 V1 格式能表示的 Payload。
+pub const DEFAULT_MAX_PAYLOAD_LEN: usize = usize::MAX;
 
 /// 默认 V1 block codec 的配置。
 ///
-/// 此类型只保存由调用方传入的最大 Payload 限制。默认值为 64 MiB；具体 codec 实现
-/// 必须在编码、解码和尾部探测中一致执行该限制。
+/// 调用方可配置最大 Payload；限制用于编码和严格解码，不用于尾界探测。
+/// 默认不额外限长，仍受 V1 格式与平台可表示范围约束。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DefaultBlockCodec {
     /// 单个 Payload 允许的最大字节数。
@@ -72,7 +72,7 @@ impl DefaultBlockCodec {
 }
 
 impl Default for DefaultBlockCodec {
-    /// 使用 64 MiB 的默认最大 Payload 限制创建 codec 配置。
+    /// 创建不额外限制 Payload 大小的 V1 codec。
     fn default() -> Self {
         Self::new(DEFAULT_MAX_PAYLOAD_LEN)
     }
@@ -83,6 +83,7 @@ impl BlockEncoder for DefaultBlockCodec {
 
     /// block_seq 必须非零，flags 必须为零，payload 不超过配置与 V1 u32 上限。
     /// 返回包含双长度和 CRC32 的完整拥有型块；非法参数返回 InvalidInput，无外部副作用。
+    /// 无法为完整块预留缓冲区时返回 ResourceExhausted。
     /// 字段布局、长度公式和 CRC 覆盖范围见本模块“默认 V1 字节契约”。
     fn encode(&self, block_seq: u64, flags: u16, payload: &[u8]) -> pi_result::Result<Self::Block> {
         // 设计已确认（不表示实现已验证）：校验序号/Flags/长度 → 计算可表示长度；
@@ -116,7 +117,7 @@ impl BlockDecoder for DefaultBlockCodec {
         // 设计已确认（不表示实现已验证）：从后向前寻找 Magic；
         // 对可表示且位于输入内的候选执行完整严格解码，返回首个成功候选尾界；
         // 失败候选继续向前搜索，不能以该结果替代中间损坏检查。
-        format_inner::find_last_complete(self, input)
+        format_inner::find_last_complete(input)
     }
 }
 
@@ -154,6 +155,7 @@ pub trait BlockDecoder: Send + Sync {
     ///
     /// 此方法只用于活动结构的尾部恢复。它可以跳过文件尾部连续的半写或垃圾字节，
     /// 但不能把中间损坏静默视为正常数据。没有任何完整 block 时返回 Ok(None)。
+    /// 不得因调用方配置的大小上限跳过格式有效的块；保留前缀由调用方严格解码。
     fn find_last_complete(&self, input: &[u8]) -> pi_result::Result<Option<usize>>;
 }
 

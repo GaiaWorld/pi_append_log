@@ -8,7 +8,8 @@
 //! 本库只发出 `tracing` 事件，不初始化全局 subscriber。最终应用可通过本 crate
 //! 重导出的 [`observability`] 模块初始化 `pi_logger` 日志 subscriber。
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 #![allow(async_fn_in_trait)]
 

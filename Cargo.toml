@@ -1,6 +1,6 @@
 [package]
 name = "pi_append_log"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 description = "Storage-agnostic append-only block log traits, codec, layout, and file backend"
 license = "MIT"
@@ -14,7 +14,7 @@ categories = ["data-structures", "filesystem"]
 async-lock = "3.5"
 crc32fast = "1.5"
 futures-core = "0.3"
-pi_async_fs = "0.1.5"
+pi_async_fs = "0.1.9"
 pi_result = "0.2"
 pi_logger = "0.11"
 

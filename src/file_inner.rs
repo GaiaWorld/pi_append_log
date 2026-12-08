@@ -258,11 +258,39 @@ impl Drop for AppendCommitGuard<'_> {
     }
 }
 
+pub(super) struct ExclusiveMmap(());
+
+impl ExclusiveMmap {
+    /// # Safety
+    /// Files mapped with this token must meet the public build_mmap lifetime contract.
+    #[allow(unsafe_code)]
+    pub(super) unsafe fn new() -> Self {
+        Self(())
+    }
+
+    #[allow(unsafe_code)]
+    async fn map(
+        &self,
+        file: &pi_async_fs::LocalFile,
+        len: u64,
+    ) -> pi_result::Result<pi_async_fs::ReadMmapHandle> {
+        if isize::try_from(len).is_err() {
+            return Err(kind_error(pi_result::ErrorKind::ResourceExhausted));
+        }
+        let range = pi_async_fs::MmapRange::new(0, len)
+            .map_err(|_| kind_error(pi_result::ErrorKind::InvalidInput))?;
+        // SAFETY: Only build_mmap can establish this token. It requires exclusive
+        // access even during cancellation cleanup; recovery drops mappings before truncating.
+        unsafe { file.map_read_only_uncoordinated(range).await }
+    }
+}
+
 pub(super) async fn build<L, D, V>(
     this: FileAppendLogBuilder<L>,
     decoder: &D,
     order: ReadOrder,
     visitor: &mut V,
+    mmap: Option<ExclusiveMmap>,
 ) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
 where
     L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
@@ -330,6 +358,19 @@ where
             }
             validate_layout_paths_for_id(&this.root, &this.layout, id)?;
             let path = this.layout.segment_name(&id);
+            if let Some(access) = &mmap {
+                let segment = MappedSegment {
+                    namespace: &this.namespace,
+                    path: &path,
+                    access,
+                    key: structure_key(id),
+                    active: is_active,
+                };
+                stopped |= segment
+                    .recover(decoder, order, (!stopped).then_some(&mut *visitor))
+                    .await?;
+                continue;
+            }
             let bytes = read_structure(&this.namespace, &path, decoder, is_active).await?;
             if !stopped {
                 let key = structure_key(id);
@@ -622,6 +663,104 @@ where
         closed_ids,
         max_id,
     })
+}
+
+struct MappedSegment<'a> {
+    // 本地文件 I/O 语境。
+    namespace: &'a LocalFileNamespace,
+    // 本次恢复的段路径。
+    path: &'a Path,
+    // 本次 build 的文件独占承诺。
+    access: &'a ExclusiveMmap,
+    // 回调借用的稳定段 key。
+    key: String,
+    // 只有活动段允许修复尾部。
+    active: bool,
+}
+
+impl MappedSegment<'_> {
+    async fn recover<D: BlockDecoder, V: AppendLogVisitor>(
+        &self,
+        decoder: &D,
+        order: ReadOrder,
+        visitor: Option<&mut V>,
+    ) -> pi_result::Result<bool> {
+        use crate::scan::{BlockScanner, TailMode};
+
+        let file = self
+            .namespace
+            .open(&self.path.to_path_buf(), FileAccessMode::ReadMmap)
+            .await?;
+        let original_len = file.byte_len().await?;
+        if original_len == 0 {
+            return self.visit_empty(visitor);
+        }
+        let mapping = self.access.map(&file, original_len).await?;
+        let tail = if self.active {
+            TailMode::RecoverActive
+        } else {
+            TailMode::Strict
+        };
+        let scanner = BlockScanner::new(decoder, mapping.as_bytes(), order, tail)?;
+        let valid_end = scanner.boundary().valid_end;
+        if valid_end == mapping.as_bytes().len() {
+            return self.deliver(scanner, visitor);
+        }
+
+        // Windows 截断前必须释放映射，且后续回调只能读取截断后的有效范围。
+        drop(mapping);
+        drop(file);
+        let recovered_len = u64::try_from(valid_end)
+            .map_err(|_| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
+        truncate_structure(self.namespace, self.path, original_len, recovered_len).await?;
+        if recovered_len == 0 {
+            return self.visit_empty(visitor);
+        }
+        if visitor.is_none() {
+            return Ok(false);
+        }
+        let file = self
+            .namespace
+            .open(&self.path.to_path_buf(), FileAccessMode::ReadMmap)
+            .await?;
+        if file.byte_len().await? != recovered_len {
+            return Err(kind_error(pi_result::ErrorKind::Conflict));
+        }
+        let mapping = self.access.map(&file, recovered_len).await?;
+        let scanner = BlockScanner::new(decoder, mapping.as_bytes(), order, TailMode::Strict)?;
+        self.deliver(scanner, visitor)
+    }
+
+    fn visit_empty<V: AppendLogVisitor>(&self, visitor: Option<&mut V>) -> pi_result::Result<bool> {
+        match visitor {
+            Some(visitor) if self.active => visitor.visit_empty_active(&self.key),
+            _ => Ok(false),
+        }
+    }
+
+    fn deliver<D: BlockDecoder, V: AppendLogVisitor>(
+        &self,
+        mut scanner: crate::scan::BlockScanner<'_, D>,
+        visitor: Option<&mut V>,
+    ) -> pi_result::Result<bool> {
+        let Some(visitor) = visitor else {
+            return Ok(false);
+        };
+        let end = scanner.boundary().valid_end;
+        while let Some(located) = scanner.next_block()? {
+            if visitor.visit(
+                located.block.encoded(),
+                BlockVisitContext {
+                    structure_key: &self.key,
+                    is_first_in_structure: located.offset == 0,
+                    is_last_in_structure: located.offset + located.block.encoded_len() == end,
+                },
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 // build 调用方必须独占 namespace；EOF 与长度复核只检测意外受管变化，不能防御

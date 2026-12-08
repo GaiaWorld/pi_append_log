@@ -17,14 +17,26 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-// 验证默认 codec 使用 64 MiB 上限，并确认调用方可以传入其他 Payload 上限。
-pub fn default_codec_exposes_sixty_four_mebibyte_limit_and_external_limit() {
-    assert_eq!(DEFAULT_MAX_PAYLOAD_LEN, 64 * 1024 * 1024);
+pub fn default_codec_accepts_payload_above_previous_limit() {
+    assert_eq!(DEFAULT_MAX_PAYLOAD_LEN, usize::MAX);
     assert_eq!(
         DefaultBlockCodec::default().max_payload_len(),
         DEFAULT_MAX_PAYLOAD_LEN
     );
     assert_eq!(DefaultBlockCodec::new(1234).max_payload_len(), 1234);
+    let codec = DefaultBlockCodec::default();
+    let payload = vec![42; 64 * 1024 * 1024 + 1];
+    let encoded = codec.encode(1, 0, &payload).unwrap();
+    drop(payload);
+    assert_eq!(
+        codec.decode_forward(&encoded).unwrap().payload().len(),
+        64 * 1024 * 1024 + 1
+    );
+    assert_eq!(codec.decode_backward(&encoded).unwrap().encoded(), encoded);
+    assert_eq!(
+        codec.find_last_complete(&encoded).unwrap(),
+        Some(encoded.len())
+    );
 }
 
 // 验证 V1 envelope 的每个字段、字段顺序、长度计算、Magic、Version、Payload 和 CRC32。
@@ -105,11 +117,18 @@ pub fn strict_decoding_rejects_invalid_fields_and_crc() {
     for result in [
         codec.encode(0, 0, b"payload"),
         codec.encode(1, 1, b"payload"),
-        codec.encode(1, 0, &vec![0; DEFAULT_MAX_PAYLOAD_LEN + 1]),
+        DefaultBlockCodec::new(6).encode(1, 0, b"payload"),
     ] {
         let error = result.expect_err("invalid encoding input must be rejected");
         assert_eq!(error.classify_error_kind(), ErrorKind::InvalidInput);
     }
+    let capped = DefaultBlockCodec::new(6);
+    assert!(capped.decode_forward(&encoded).is_err());
+    assert!(capped.decode_backward(&encoded).is_err());
+    assert_eq!(
+        capped.find_last_complete(&encoded).unwrap(),
+        Some(encoded.len())
+    );
 }
 
 // 验证尾部恢复可以跳过半写 block 和垃圾，并返回最后一个完整 block 的结束偏移；空输入返回 None。

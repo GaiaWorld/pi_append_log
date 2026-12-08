@@ -58,6 +58,138 @@ fn error_kind<T>(result: Result<T>, expected: ErrorKind) {
         Err(e) => assert_eq!(e.classify_error_kind(), expected),
     }
 }
+
+pub async fn recovery_does_not_truncate_valid_tail_above_configured_limit() {
+    let codec = DefaultBlockCodec::default();
+    let capped = DefaultBlockCodec::new(4);
+    let oversized = codec.encode(2, 0, b"larger").unwrap();
+    let input = [block(1), oversized, b"torn tail".to_vec()].concat();
+    for order in orders() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        let active = root.join("00000001");
+        fs::write(&active, &input).unwrap();
+        for mmap in [false, true] {
+            let mut visitor = Visitor::default();
+            let result = if mmap {
+                // SAFETY: The sandbox is private and the visitor does not modify it.
+                unsafe {
+                    builder(&root)
+                        .build_mmap(&capped, order, &mut visitor)
+                        .await
+                }
+            } else {
+                builder(&root).build(&capped, order, &mut visitor).await
+            };
+            assert!(result.is_err());
+            assert!(visitor.records.is_empty());
+            assert_eq!(fs::read(&active).unwrap(), input);
+        }
+    }
+}
+
+pub async fn mmap_recovers_large_blocks_and_repairs_tail_before_delivery() {
+    use std::io::Write;
+
+    struct MmapVisitor<'a> {
+        active: &'a Path,
+        valid_len: u64,
+        records: Vec<(usize, bool, bool)>,
+    }
+    impl AppendLogVisitor for MmapVisitor<'_> {
+        fn visit(&mut self, bytes: &[u8], ctx: BlockVisitContext<'_>) -> Result<bool> {
+            assert_eq!(fs::metadata(self.active).unwrap().len(), self.valid_len);
+            assert_eq!(ctx.structure_key, "00000001");
+            self.records.push((
+                bytes.len(),
+                ctx.is_first_in_structure,
+                ctx.is_last_in_structure,
+            ));
+            Ok(false)
+        }
+    }
+
+    let codec = DefaultBlockCodec::default();
+    let big = codec.encode(2, 0, &vec![0; 64 * 1024 * 1024 + 1]).unwrap();
+    let small = block(1);
+    let valid_len = (small.len() + big.len()) as u64;
+    for order in orders() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        let active = root.join("00000001");
+        let mut file = fs::File::create(&active).unwrap();
+        file.write_all(&small).unwrap();
+        file.write_all(&big).unwrap();
+        file.write_all(b"torn tail").unwrap();
+        drop(file);
+        let mut visitor = MmapVisitor {
+            active: &active,
+            valid_len,
+            records: Vec::new(),
+        };
+        // SAFETY: This test alone owns the sandbox; the visitor only reads metadata.
+        let result =
+            unsafe { builder(&root).build_mmap(&codec, order, &mut visitor).await }.unwrap();
+        let mut expected = [(small.len(), true, false), (big.len(), false, true)];
+        if order == ReadOrder::Backward {
+            expected.reverse();
+        }
+        assert_eq!(visitor.records, expected);
+        assert_eq!(
+            result
+                .storage
+                .append(block(3), AppendOptions::default())
+                .await
+                .unwrap(),
+            valid_len + block(3).len() as u64
+        );
+    }
+}
+
+pub async fn mmap_checks_corruption_and_repairs_active_after_visitor_stop() {
+    let codec = DefaultBlockCodec::default();
+    for (first, second) in [
+        (vec![], [damaged(2), block(3), b"tail".to_vec()].concat()),
+        (damaged(1), block(2)),
+    ] {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        let active = root.join("00000002");
+        fs::write(root.join("00000001"), first).unwrap();
+        fs::write(&active, &second).unwrap();
+        let mut visitor = Visitor::default();
+        // SAFETY: The sandbox is private and the visitor only copies its borrowed blocks.
+        let result = unsafe {
+            builder(&root)
+                .build_mmap(&codec, ReadOrder::Forward, &mut visitor)
+                .await
+        };
+        error_kind(result, ErrorKind::Corrupted);
+        assert!(visitor.records.is_empty());
+        assert_eq!(fs::read(&active).unwrap(), second);
+    }
+
+    let sandbox = Sandbox::new();
+    let root = sandbox.populated();
+    let active = root.join("00000003");
+    fs::write(root.join("00000001"), block(1)).unwrap();
+    fs::write(root.join("00000002"), damaged(2)).unwrap();
+    fs::write(&active, b"torn tail").unwrap();
+    let mut visitor = Visitor {
+        stop: true,
+        ..Default::default()
+    };
+    // SAFETY: The sandbox is private and no callback modifies it.
+    let result = unsafe {
+        builder(&root)
+            .build_mmap(&codec, ReadOrder::Forward, &mut visitor)
+            .await
+    }
+    .unwrap();
+    assert_eq!(visitor.records.len(), 1);
+    assert_eq!(fs::metadata(&active).unwrap().len(), 0);
+    assert_eq!(result.recovered_closed.len(), 2);
+}
 #[derive(Default)]
 struct Visitor {
     records: Vec<(Vec<u8>, String, bool, bool)>,

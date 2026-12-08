@@ -7,13 +7,10 @@ mod default_codec_test_inner;
 /// @api:src/format.rs
 /// @impl:src/format_inner.rs
 /// @kind: contract
-/// Scenario: default_codec_exposes_sixty_four_mebibyte_limit_and_external_limit
-/// Given 默认 codec 和自定义上限 1234 的 codec
-/// When 读取 Payload 上限
-/// Then 默认常量与实例均为 64 * 1024 * 1024，自定义实例为 1234
+/// 默认 codec 可编码和解码超过原 64 MiB 上限的块。
 #[test]
-fn default_codec_exposes_sixty_four_mebibyte_limit_and_external_limit() {
-    default_codec_test_inner::default_codec_exposes_sixty_four_mebibyte_limit_and_external_limit();
+fn default_codec_accepts_payload_above_previous_limit() {
+    default_codec_test_inner::default_codec_accepts_payload_above_previous_limit();
 }
 
 /// 契约：AL-06 / design/append-log/design.md / DefaultBlockCodec
@@ -47,7 +44,7 @@ fn forward_and_backward_decoding_returns_a_borrowed_complete_block() {
 /// @impl:src/format_inner.rs
 /// @kind: contract
 /// Scenario: strict_decoding_rejects_invalid_fields_and_crc
-/// Given CRC 损坏块、零序号、Flags 1 或超默认上限 Payload
+/// Given CRC 损坏块、零序号、Flags 1 或超过显式上限的 Payload
 /// When 解码损坏块或编码非法输入
 /// Then 每种非法输入均失败
 #[test]

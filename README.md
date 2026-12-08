@@ -8,6 +8,12 @@
 
 概念见 [concepts.md](design/append-log/concepts.md)，范围、设计取舍与源码入口见 [design.md](design/append-log/design.md)。具体接口契约与主流程位于源码壳。0.5.0 增加正反向零拷贝扫描、显式归档修饰和通用解码视图构造，并完善默认八位 ID 的边界检查。验证覆盖与限制见设计文档。
 
+## 0.5.3 更新说明
+
+- 文件独占的部署可显式使用 `unsafe FileAppendLogBuilder::build_mmap()`，无需将整段复制到堆上。原有安全 `build()` 不变。
+- 默认 codec 不再附加 64 MiB 上限。V1 格式边界不变；显式上限仍用于编码和严格解码，但不参与尾界探测。
+- `pi_async_fs` 依赖升级至 `0.1.9`。
+
 ## 0.5.2 更新说明
 
 - 文件后端新增 `FileAppendLog::active_path()`。它同步返回已发布活动段的路径快照，不执行文件 I/O；并发轮转时可能返回旧路径。通用 trait 和 `rotate()` 的返回值不变。
@@ -52,6 +58,14 @@ fn main() -> pi_result::Result<()> {
 - 正反遍历均返回原输入相对偏移和借用视图；失败不推进游标，耗尽后稳定返回 None。不检查跨块序号单调性。
 - mmap 等输入须由调用方保证借用期间字节稳定；扫描有效尾界不代表文件已截断或持久化。
 
+## 大文件恢复
+
+部署能保证文件独占时，可用文件后端专用的 `unsafe FileAppendLogBuilder::build_mmap(&decoder, order, &mut visitor)` 恢复。通用的 `AppendLogBuilder::build` 仍是安全接口，沿用缓冲读取；不会自动切换到 mmap。
+
+调用方须在建图、回调和取消后的底层清理期间，阻止其他进程、句柄和路径别名修改、截断或替换相关文件；decoder 和 visitor 也不得这样做。活动段先校验有效前缀，释放映射后才截断、刷新；如需交付历史块，再映射保留前缀。恢复完成后不持有映射。
+
+映射路径不分配整段堆缓冲或块位置数组，但仍需要可映射的地址空间，CRC 验证也会访问有效数据页。映射失败直接返回错误，不回退到整段堆读取。默认 codec 不再额外限制单块为 64 MiB。显式上限只约束编码和严格解码，不参与尾界探测；恢复遇到合法但超过显式上限的块会报错，不会把它当坏尾截断。
+
 ## 归档命名
 
 调用 archive(closed, prefix, suffix)，prefix 自带分隔符，suffix 自带扩展名，不自动补字符。默认文件布局示例：
@@ -71,7 +85,7 @@ fn main() -> pi_result::Result<()> {
 - Layout 新增带默认实现的 validate_structure_id；自定义布局现有实现仍兼容。默认 archive_name_with_affixes 对显式修饰返回 Unsupported，需要支持时覆写。
 - DefaultFileLayout 仅支持 ID 1..=99_999_999。非空结构耗尽后 rotate 返回 ResourceExhausted，owner 仍可追加；空结构仍返回 None。自定义布局与稳定 key 保留宽 ID 能力。
 - DecodedBlock::new 允许外部 decoder 构造借用视图，仅校验切片归属、非空 encoded 和非零序号；格式与 CRC 校验仍由 decoder 负责。
-- Codec 配置接受任意 usize，实际 payload 同时受配置与 V1 格式上限约束，默认上限为 64 MiB。不增加 rotate 取消保护，不保证父目录 create/rename 掉电耐久。
+- 0.5.0 的默认 codec 上限为 64 MiB；当前默认不再附加此限制，实际 payload 仍受 V1 格式和平台限制，需要业务上限时使用 `DefaultBlockCodec::new(max_payload_len)`。不增加 rotate 取消保护，不保证父目录 create/rename 掉电耐久。
 
 ## 稳定结构 Key
 
