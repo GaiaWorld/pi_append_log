@@ -28,11 +28,13 @@ pub mod scan;
 pub use pi_logger::observability;
 
 pub use format::{
-    BlockDecoder, BlockEncoder, DEFAULT_BODY_FIXED_LEN, DEFAULT_ENCODED_FIXED_LEN, DEFAULT_MAGIC,
-    DEFAULT_MAGIC_BYTES, DEFAULT_MAX_PAYLOAD_LEN, DEFAULT_VERSION, DecodedBlock, DefaultBlockCodec,
+    BlockDecoder, BlockEncoder, CrcSkippableBlockDecoder, DEFAULT_BODY_FIXED_LEN,
+    DEFAULT_ENCODED_FIXED_LEN, DEFAULT_MAGIC, DEFAULT_MAGIC_BYTES, DEFAULT_MAX_PAYLOAD_LEN,
+    DEFAULT_VERSION, DecodedBlock, DefaultBlockCodec,
 };
 
 pub use storage::{
     AppendLog, AppendLogBuilder, AppendLogVisitor, AppendOptions, BlockVisitContext, BuildResult,
-    ClosedStructure, Layout, ReadOrder,
+    ClosedStructure, Layout, ReadOrder, StreamingAppendLogBuilder, StreamingBlockReader,
+    StreamingLogVisitor,
 };

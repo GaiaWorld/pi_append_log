@@ -1,75 +1,71 @@
 use super::*;
 use pi_result::InteropResultExt;
 
-pub(super) fn new<'a, D: BlockDecoder>(
-    decoder: &'a D,
-    input: &'a [u8],
-    order: ReadOrder,
-    tail: TailMode,
-) -> pi_result::Result<BlockScanner<'a, D>> {
-    let valid_end = match tail {
-        TailMode::Strict => input.len(),
-        TailMode::RecoverActive => decoder.find_last_complete(input)?.unwrap_or(0),
-    };
-    if valid_end > input.len() {
-        return Err(invalid_data(
-            "decoder returned a tail boundary outside input",
-        ));
-    }
-
-    // 尾部探测只给出候选结束位置，不能证明此前连续有效。
-    // 始终从头严格验证整个保留前缀，避免完整尾块掩盖中间损坏；只保存一个偏移。
-    let mut offset = 0;
-    while offset < valid_end {
-        let remaining = &input[offset..valid_end];
-        let block = decoder.decode_forward(remaining)?;
-        validate_block(remaining, &block, ReadOrder::Forward)?;
-        offset += block.encoded_len();
-    }
-
-    Ok(BlockScanner {
-        decoder,
-        input,
-        order,
-        remaining: 0..valid_end,
-        boundary: ScanBoundary {
-            input_len: input.len(),
-            valid_end,
-        },
-    })
-}
-
-pub(super) fn next_block<'a, D: BlockDecoder>(
-    scanner: &mut BlockScanner<'a, D>,
-) -> pi_result::Result<Option<LocatedBlock<'a>>> {
-    if scanner.remaining.is_empty() {
-        return Ok(None);
-    }
-
-    let remaining = &scanner.input[scanner.remaining.clone()];
-    let block = match scanner.order {
-        ReadOrder::Forward => scanner.decoder.decode_forward(remaining)?,
-        ReadOrder::Backward => scanner.decoder.decode_backward(remaining)?,
-    };
-    validate_block(remaining, &block, scanner.order)?;
-
-    // 解码与边界检查全部成功后再提交游标；任何错误均保留原范围供调用方重试。
-    let offset = match scanner.order {
-        ReadOrder::Forward => {
-            let offset = scanner.remaining.start;
-            scanner.remaining.start += block.encoded_len();
-            offset
+impl<'a, D: BlockDecoder> BlockScanner<'a, D> {
+    pub(super) fn new_inner(
+        decoder: &'a D,
+        input: &'a [u8],
+        order: ReadOrder,
+        tail: TailMode,
+    ) -> pi_result::Result<BlockScanner<'a, D>> {
+        let valid_end = match tail {
+            TailMode::Strict => input.len(),
+            TailMode::RecoverActive => decoder.find_last_complete(input)?.unwrap_or(0),
+        };
+        if valid_end > input.len() {
+            return Err(invalid_data(
+                "decoder returned a tail boundary outside input",
+            ));
         }
-        ReadOrder::Backward => {
-            scanner.remaining.end -= block.encoded_len();
-            scanner.remaining.end
-        }
-    };
-    Ok(Some(LocatedBlock { offset, block }))
-}
 
-pub(super) fn boundary<D: BlockDecoder>(scanner: &BlockScanner<'_, D>) -> ScanBoundary {
-    scanner.boundary
+        // 尾部探测只给出候选结束位置，不能证明此前连续有效。
+        // 始终从头严格验证整个保留前缀，避免完整尾块掩盖中间损坏；只保存一个偏移。
+        let mut offset = 0;
+        while offset < valid_end {
+            let remaining = &input[offset..valid_end];
+            let block = decoder.decode_forward(remaining)?;
+            validate_block(remaining, &block, ReadOrder::Forward)?;
+            offset += block.encoded_len();
+        }
+
+        Ok(BlockScanner {
+            decoder,
+            input,
+            order,
+            remaining: 0..valid_end,
+            boundary: ScanBoundary {
+                input_len: input.len(),
+                valid_end,
+            },
+        })
+    }
+
+    pub(super) fn next_block_inner(&mut self) -> pi_result::Result<Option<LocatedBlock<'a>>> {
+        if self.remaining.is_empty() {
+            return Ok(None);
+        }
+
+        let remaining = &self.input[self.remaining.clone()];
+        let block = match self.order {
+            ReadOrder::Forward => self.decoder.decode_forward(remaining)?,
+            ReadOrder::Backward => self.decoder.decode_backward(remaining)?,
+        };
+        validate_block(remaining, &block, self.order)?;
+
+        // 解码与边界检查全部成功后再提交游标；任何错误均保留原范围供调用方重试。
+        let offset = match self.order {
+            ReadOrder::Forward => {
+                let offset = self.remaining.start;
+                self.remaining.start += block.encoded_len();
+                offset
+            }
+            ReadOrder::Backward => {
+                self.remaining.end -= block.encoded_len();
+                self.remaining.end
+            }
+        };
+        Ok(Some(LocatedBlock { offset, block }))
+    }
 }
 
 // 不解释格式，仅检查 decoder 返回了当前范围首/尾的非空借用块。

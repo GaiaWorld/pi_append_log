@@ -2,53 +2,73 @@
 
 use super::*;
 
-pub(super) fn validate_default_structure_id(structure_id: &u64) -> pi_result::Result<()> {
-    if !(1..=99_999_999).contains(structure_id) {
-        return Err(kind_error(pi_result::ErrorKind::ResourceExhausted));
-    }
-    Ok(())
-}
-
-pub(super) fn segment_name(layout: &DefaultFileLayout, structure_id: &u64) -> PathBuf {
-    layout.root.join(structure_key(*structure_id))
-}
-
-pub(super) fn archive_name(layout: &DefaultFileLayout, structure_id: &u64) -> PathBuf {
-    layout
-        .root
-        .join(format!("{}.archive", structure_key(*structure_id)))
-}
-
-pub(super) fn archive_name_with_affixes(
-    layout: &DefaultFileLayout,
-    structure_id: &u64,
-    prefix: Option<&str>,
-    suffix: Option<&str>,
-) -> pi_result::Result<PathBuf> {
-    let prefix = prefix.unwrap_or("");
-    let suffix = suffix.unwrap_or(".archive");
-    // 修饰是字面名称片段，不是路径；两种分隔符在所有平台上均拒绝。
-    for affix in [prefix, suffix] {
-        let bytes = affix.as_bytes();
-        if affix.contains(['/', '\\'])
-            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        {
-            return Err(kind_error(pi_result::ErrorKind::InvalidInput));
+impl FileClosed {
+    pub(super) fn clone_inner(&self) -> Self {
+        Self {
+            owner: Arc::clone(&self.owner),
+            structure_id: self.structure_id,
+            structure_key: self.structure_key.clone(),
         }
     }
-    let name = format!("{prefix}{}{suffix}", structure_key(*structure_id));
-    validate_file_name(std::ffi::OsStr::new(&name))?;
-    let path = layout.root.join(name);
-    validate_direct_path(&layout.root, &path)?;
-    Ok(path)
+
+    pub(super) fn eq_inner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner) && self.structure_id == other.structure_id
+    }
 }
 
-pub(super) fn parse_segment_name(layout: &DefaultFileLayout, name: &Path) -> Option<u64> {
-    parse_name(name, &layout.root, "segment")
-}
+impl DefaultFileLayout {
+    pub(super) fn new_inner(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
 
-pub(super) fn parse_archive_name(layout: &DefaultFileLayout, name: &Path) -> Option<u64> {
-    parse_name(name, &layout.root, "archive")
+    pub(super) fn validate_default_structure_id_inner(structure_id: &u64) -> pi_result::Result<()> {
+        if !(1..=99_999_999).contains(structure_id) {
+            return Err(kind_error(pi_result::ErrorKind::ResourceExhausted));
+        }
+        Ok(())
+    }
+
+    pub(super) fn segment_name_inner(layout: &DefaultFileLayout, structure_id: &u64) -> PathBuf {
+        layout.root.join(structure_key(*structure_id))
+    }
+
+    pub(super) fn archive_name_inner(layout: &DefaultFileLayout, structure_id: &u64) -> PathBuf {
+        layout
+            .root
+            .join(format!("{}.archive", structure_key(*structure_id)))
+    }
+
+    pub(super) fn archive_name_with_affixes_inner(
+        layout: &DefaultFileLayout,
+        structure_id: &u64,
+        prefix: Option<&str>,
+        suffix: Option<&str>,
+    ) -> pi_result::Result<PathBuf> {
+        let prefix = prefix.unwrap_or("");
+        let suffix = suffix.unwrap_or(".archive");
+        // 修饰是字面名称片段，不是路径；两种分隔符在所有平台上均拒绝。
+        for affix in [prefix, suffix] {
+            let bytes = affix.as_bytes();
+            if affix.contains(['/', '\\'])
+                || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            {
+                return Err(kind_error(pi_result::ErrorKind::InvalidInput));
+            }
+        }
+        let name = format!("{prefix}{}{suffix}", structure_key(*structure_id));
+        validate_file_name(std::ffi::OsStr::new(&name))?;
+        let path = layout.root.join(name);
+        validate_direct_path(&layout.root, &path)?;
+        Ok(path)
+    }
+
+    pub(super) fn parse_segment_name_inner(layout: &DefaultFileLayout, name: &Path) -> Option<u64> {
+        parse_name(name, &layout.root, "segment")
+    }
+
+    pub(super) fn parse_archive_name_inner(layout: &DefaultFileLayout, name: &Path) -> Option<u64> {
+        parse_name(name, &layout.root, "archive")
+    }
 }
 
 fn parse_name(path: &Path, root: &Path, state: &str) -> Option<u64> {
@@ -258,13 +278,13 @@ impl Drop for AppendCommitGuard<'_> {
     }
 }
 
-pub(super) struct ExclusiveMmap(());
+struct ExclusiveMmap(());
 
 impl ExclusiveMmap {
     /// # Safety
     /// Files mapped with this token must meet the public build_mmap lifetime contract.
     #[allow(unsafe_code)]
-    pub(super) unsafe fn new() -> Self {
+    unsafe fn new() -> Self {
         Self(())
     }
 
@@ -285,340 +305,591 @@ impl ExclusiveMmap {
     }
 }
 
-pub(super) async fn build<L, D, V>(
-    this: FileAppendLogBuilder<L>,
-    decoder: &D,
-    order: ReadOrder,
-    visitor: &mut V,
-    mmap: Option<ExclusiveMmap>,
-) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
-where
-    L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
-    D: BlockDecoder + Send + Sync,
-    V: AppendLogVisitor + Send,
-{
-    if !this.root.is_absolute() {
-        return Err(kind_error(pi_result::ErrorKind::InvalidInput));
-    }
-    validate_layout_paths_for_id(&this.root, &this.layout, 1)?;
-    let _operation = Arc::new(async_lock::Mutex::new(())).lock_arc().await;
-    async {
-        if let Err(failure) = this.namespace.create_dir_all(&this.root).await {
-            return Err(failure.into_parts().0);
+// 预检与交付复用同一个段级解码器；活动段始终用 Verify。
+enum RecoveryDecoder<'a, B> {
+    Verify(&'a dyn BlockDecoder<Block = B>),
+    Skip(&'a dyn crate::format::CrcSkippableBlockDecoder<Block = B>),
+}
+
+impl<B: AsRef<[u8]> + Clone + Send + Sync + 'static> BlockDecoder for RecoveryDecoder<'_, B> {
+    type Block = B;
+
+    fn decode_forward<'a>(
+        &self,
+        input: &'a [u8],
+    ) -> pi_result::Result<crate::format::DecodedBlock<'a>> {
+        match self {
+            Self::Verify(decoder) => decoder.decode_forward(input),
+            Self::Skip(decoder) => decoder.decode_forward_without_crc(input),
         }
-        let discovered = discover(&this.namespace, &this.root, &this.layout).await?;
-        let discovered_active_id = match discovered.active_id {
-            Some(id) => id,
-            None => {
-                let id = discovered.max_id.checked_add(1).unwrap_or(1);
+    }
+
+    fn decode_backward<'a>(
+        &self,
+        input: &'a [u8],
+    ) -> pi_result::Result<crate::format::DecodedBlock<'a>> {
+        match self {
+            Self::Verify(decoder) => decoder.decode_backward(input),
+            Self::Skip(decoder) => decoder.decode_backward_without_crc(input),
+        }
+    }
+
+    fn find_last_complete(&self, input: &[u8]) -> pi_result::Result<Option<usize>> {
+        match self {
+            Self::Verify(decoder) => decoder.find_last_complete(input),
+            Self::Skip(decoder) => decoder.find_last_complete_without_crc(input),
+        }
+    }
+}
+
+impl<L> FileAppendLogBuilder<L> {
+    pub(super) fn new_inner(root: impl Into<PathBuf>, layout: L) -> Self {
+        Self {
+            root: root.into(),
+            layout,
+            closed_segment_crc: ClosedSegmentCrc::Verify,
+            namespace: LocalFileNamespace::new(),
+        }
+    }
+
+    pub(super) fn with_closed_segment_crc_inner(mut self, policy: ClosedSegmentCrc) -> Self {
+        self.closed_segment_crc = policy;
+        self
+    }
+
+    fn closed_segment_decoder<'a, D: BlockDecoder>(
+        &self,
+        decoder: &'a D,
+    ) -> pi_result::Result<RecoveryDecoder<'a, D::Block>> {
+        match self.closed_segment_crc {
+            ClosedSegmentCrc::Verify => Ok(RecoveryDecoder::Verify(decoder)),
+            ClosedSegmentCrc::Skip => decoder
+                .as_crc_skippable()
+                .map(RecoveryDecoder::Skip)
+                .ok_or_else(|| kind_error(pi_result::ErrorKind::Unsupported)),
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) async unsafe fn build_mmap_inner<D, V>(
+        self,
+        decoder: &D,
+        order: ReadOrder,
+        visitor: &mut V,
+    ) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone,
+        D: BlockDecoder,
+        V: AppendLogVisitor + Send,
+    {
+        // SAFETY: The caller guarantees the public build_mmap lifetime contract.
+        Self::build_recovery(
+            self,
+            decoder,
+            order,
+            visitor,
+            Some(unsafe { ExclusiveMmap::new() }),
+        )
+        .await
+    }
+}
+
+impl<L> FileAppendLogBuilder<L> {
+    #[allow(unsafe_code)]
+    pub(super) async unsafe fn build_streaming_inner<V>(
+        self,
+        order: ReadOrder,
+        visitor: &mut V,
+    ) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone,
+        V: StreamingLogVisitor + Send,
+    {
+        // SAFETY: The public unsafe entry guarantees exclusivity for recovery, cancellation
+        // cleanup and the whole lifetime of the returned storage.
+        let access = unsafe { ExclusiveMmap::new() };
+        Self::build_streaming_recovery(self, order, visitor, access).await
+    }
+
+    // 与 build_recovery 共用发现、活动段初始化、遍历、停止和 owner 构造；差异是只走映射
+    // 交付，且访问器换成 StreamingLogVisitor，因此保留为独立编排而不是塞入同一函数。
+    async fn build_streaming_recovery<V>(
+        this: FileAppendLogBuilder<L>,
+        order: ReadOrder,
+        visitor: &mut V,
+        access: ExclusiveMmap,
+    ) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone,
+        V: StreamingLogVisitor + Send,
+    {
+        // Streaming has no injected decoder; it always uses the default V1 codec.
+        let codec = crate::format::DefaultBlockCodec::default();
+        let closed_decoder = this.closed_segment_decoder(&codec)?;
+        let active_decoder = RecoveryDecoder::Verify(&codec);
+        if !this.root.is_absolute() {
+            return Err(kind_error(pi_result::ErrorKind::InvalidInput));
+        }
+        validate_layout_paths_for_id(&this.root, &this.layout, 1)?;
+        let _operation = Arc::new(async_lock::Mutex::new(())).lock_arc().await;
+        async {
+            if let Err(failure) = this.namespace.create_dir_all(&this.root).await {
+                return Err(failure.into_parts().0);
+            }
+            let discovered = discover(&this.namespace, &this.root, &this.layout).await?;
+            let discovered_active_id = match discovered.active_id {
+                Some(id) => id,
+                None => {
+                    let id = discovered.max_id.checked_add(1).unwrap_or(1);
+                    validate_layout_paths_for_id(&this.root, &this.layout, id)?;
+                    let path = this.layout.segment_name(&id);
+                    let mut file =
+                        match create_new(&this.namespace, &path, FileAccessMode::Append).await {
+                            CreateOutcome::Created(file) => file,
+                            CreateOutcome::Failed { error, evidence } => {
+                                return Err(match evidence {
+                                    CreateTargetEvidence::NotCreatedByOperation
+                                        if error.classify_error_kind()
+                                            == pi_result::ErrorKind::AlreadyExists =>
+                                    {
+                                        kind_error(pi_result::ErrorKind::Conflict)
+                                    }
+                                    _ => error,
+                                });
+                            }
+                        };
+                    file.flush(FileFlushMode::DataAndMetadata).await?;
+                    id
+                }
+            };
+            let active_id = discovered_active_id;
+            let active_atomic = i64::try_from(active_id)
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
+
+            let recovered_ids = discovered.closed_ids.clone();
+            let mut structures = recovered_ids.clone();
+            structures.push(active_id);
+            structures.sort_unstable();
+            let structure_count = structures.len();
+            let mut stopped = false;
+            for position in 0..structure_count {
+                let structure_index = if matches!(order, ReadOrder::Forward) {
+                    position
+                } else {
+                    structure_count - position - 1
+                };
+                let id = structures[structure_index];
+                let is_active = id == active_id;
+                // 停止历史读取不影响取得可写 owner 所必需的活动段恢复。
+                if stopped && !is_active {
+                    continue;
+                }
                 validate_layout_paths_for_id(&this.root, &this.layout, id)?;
                 let path = this.layout.segment_name(&id);
-                let mut file =
-                    match create_new(&this.namespace, &path, FileAccessMode::Append).await {
-                        CreateOutcome::Created(file) => file,
-                        CreateOutcome::Failed { error, evidence } => {
-                            return Err(match evidence {
-                                CreateTargetEvidence::NotCreatedByOperation
-                                    if error.classify_error_kind()
-                                        == pi_result::ErrorKind::AlreadyExists =>
-                                {
-                                    kind_error(pi_result::ErrorKind::Conflict)
-                                }
-                                _ => error,
-                            });
-                        }
-                    };
-                file.flush(FileFlushMode::DataAndMetadata).await?;
-                id
-            }
-        };
-        let active_id = discovered_active_id;
-        let active_atomic = i64::try_from(active_id)
-            .ok()
-            .filter(|id| *id > 0)
-            .ok_or_else(|| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
-
-        let recovered_ids = discovered.closed_ids.clone();
-        let mut structures = recovered_ids.clone();
-        structures.push(active_id);
-        structures.sort_unstable();
-        let structure_count = structures.len();
-        let mut stopped = false;
-        for position in 0..structure_count {
-            let structure_index = if matches!(order, ReadOrder::Forward) {
-                position
-            } else {
-                structure_count - position - 1
-            };
-            let id = structures[structure_index];
-            let is_active = id == active_id;
-            // 停止历史读取不影响取得可写 owner 所必需的活动段恢复。
-            if stopped && !is_active {
-                continue;
-            }
-            validate_layout_paths_for_id(&this.root, &this.layout, id)?;
-            let path = this.layout.segment_name(&id);
-            if let Some(access) = &mmap {
+                let decoder = if is_active {
+                    &active_decoder
+                } else {
+                    &closed_decoder
+                };
                 let segment = MappedSegment {
                     namespace: &this.namespace,
                     path: &path,
-                    access,
+                    access: &access,
                     key: structure_key(id),
                     active: is_active,
                 };
                 stopped |= segment
-                    .recover(decoder, order, (!stopped).then_some(&mut *visitor))
+                    .recover_streaming(decoder, order, (!stopped).then_some(&mut *visitor))
                     .await?;
-                continue;
             }
-            let bytes = read_structure(&this.namespace, &path, decoder, is_active).await?;
-            if !stopped {
-                let key = structure_key(id);
-                stopped = if is_active && bytes.is_empty() {
-                    visitor.visit_empty_active(&key)?
-                } else {
-                    visit_structure(&bytes, &key, decoder, order, visitor)?
-                };
-            }
-        }
 
-        let owner = Arc::new(OwnerToken);
-        let storage = FileAppendLog {
-            root: this.root,
-            layout: this.layout,
-            active_id: AtomicI64::new(active_atomic),
-            owner: Arc::clone(&owner),
-            operation: Arc::new(async_lock::Mutex::new(())),
-            namespace: this.namespace,
-        };
-        let recovered_closed = recovered_ids
-            .into_iter()
-            .map(|structure_id| FileClosed {
+            let owner = Arc::new(OwnerToken);
+            let storage = FileAppendLog {
+                root: this.root,
+                layout: this.layout,
+                active_id: AtomicI64::new(active_atomic),
                 owner: Arc::clone(&owner),
-                structure_id,
-                structure_key: structure_key(structure_id),
+                operation: Arc::new(async_lock::Mutex::new(())),
+                namespace: this.namespace,
+            };
+            let recovered_closed = recovered_ids
+                .into_iter()
+                .map(|structure_id| FileClosed {
+                    owner: Arc::clone(&owner),
+                    structure_id,
+                    structure_key: structure_key(structure_id),
+                })
+                .collect();
+            Ok(BuildResult {
+                storage,
+                recovered_closed,
             })
-            .collect();
-        Ok(BuildResult {
-            storage,
-            recovered_closed,
-        })
+        }
+        .await
     }
-    .await
-}
 
-pub(super) async fn append<'a, L, B>(
-    this: &'a FileAppendLog<L>,
-    block: B,
-    options: crate::AppendOptions,
-) -> pi_result::Result<u64>
-where
-    L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
-    B: pi_async_fs::DetachableWriteBuffer + Send + 'a,
-    B::Detached: Send,
-    B::Recovery: Send + 'a,
-{
-    async {
-        if block.as_ref().is_empty() {
+    pub(super) async fn build_inner<D, V>(
+        self,
+        decoder: &D,
+        order: ReadOrder,
+        visitor: &mut V,
+    ) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone,
+        D: BlockDecoder,
+        V: AppendLogVisitor + Send,
+    {
+        Self::build_recovery(self, decoder, order, visitor, None).await
+    }
+
+    async fn build_recovery<D, V>(
+        this: FileAppendLogBuilder<L>,
+        decoder: &D,
+        order: ReadOrder,
+        visitor: &mut V,
+        mmap: Option<ExclusiveMmap>,
+    ) -> pi_result::Result<BuildResult<FileAppendLog<L>>>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone,
+        D: BlockDecoder,
+        V: AppendLogVisitor + Send,
+    {
+        let closed_decoder = this.closed_segment_decoder(decoder)?;
+        let active_decoder = RecoveryDecoder::Verify(decoder);
+        if !this.root.is_absolute() {
             return Err(kind_error(pi_result::ErrorKind::InvalidInput));
         }
-        let operation = Arc::clone(&this.operation);
-        let lease = Arc::new(OperationLease {
-            _guard: operation.lock_arc().await,
-        });
-        this.ensure_ready().await?;
-        let path = this.active_path()?;
-        let mut file = this.open_active_append(&path).await?;
-        let mut guard = AppendCommitGuard::new(&this.active_id);
-        let guarded = GuardedWriteBuffer {
-            buffer: block,
-            lease: Arc::clone(&lease),
-        };
-        if let Err(failure) = file.append(guarded).await {
-            return Err(failure.into_parts().0);
+        validate_layout_paths_for_id(&this.root, &this.layout, 1)?;
+        let _operation = Arc::new(async_lock::Mutex::new(())).lock_arc().await;
+        async {
+            if let Err(failure) = this.namespace.create_dir_all(&this.root).await {
+                return Err(failure.into_parts().0);
+            }
+            let discovered = discover(&this.namespace, &this.root, &this.layout).await?;
+            let discovered_active_id = match discovered.active_id {
+                Some(id) => id,
+                None => {
+                    let id = discovered.max_id.checked_add(1).unwrap_or(1);
+                    validate_layout_paths_for_id(&this.root, &this.layout, id)?;
+                    let path = this.layout.segment_name(&id);
+                    let mut file =
+                        match create_new(&this.namespace, &path, FileAccessMode::Append).await {
+                            CreateOutcome::Created(file) => file,
+                            CreateOutcome::Failed { error, evidence } => {
+                                return Err(match evidence {
+                                    CreateTargetEvidence::NotCreatedByOperation
+                                        if error.classify_error_kind()
+                                            == pi_result::ErrorKind::AlreadyExists =>
+                                    {
+                                        kind_error(pi_result::ErrorKind::Conflict)
+                                    }
+                                    _ => error,
+                                });
+                            }
+                        };
+                    file.flush(FileFlushMode::DataAndMetadata).await?;
+                    id
+                }
+            };
+            let active_id = discovered_active_id;
+            let active_atomic = i64::try_from(active_id)
+                .ok()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
+
+            let recovered_ids = discovered.closed_ids.clone();
+            let mut structures = recovered_ids.clone();
+            structures.push(active_id);
+            structures.sort_unstable();
+            let structure_count = structures.len();
+            let mut stopped = false;
+            for position in 0..structure_count {
+                let structure_index = if matches!(order, ReadOrder::Forward) {
+                    position
+                } else {
+                    structure_count - position - 1
+                };
+                let id = structures[structure_index];
+                let is_active = id == active_id;
+                // 停止历史读取不影响取得可写 owner 所必需的活动段恢复。
+                if stopped && !is_active {
+                    continue;
+                }
+                validate_layout_paths_for_id(&this.root, &this.layout, id)?;
+                let path = this.layout.segment_name(&id);
+                let decoder = if is_active {
+                    &active_decoder
+                } else {
+                    &closed_decoder
+                };
+                if let Some(access) = &mmap {
+                    let segment = MappedSegment {
+                        namespace: &this.namespace,
+                        path: &path,
+                        access,
+                        key: structure_key(id),
+                        active: is_active,
+                    };
+                    stopped |= segment
+                        .recover(decoder, order, (!stopped).then_some(&mut *visitor))
+                        .await?;
+                    continue;
+                }
+                let bytes = read_structure(&this.namespace, &path, decoder, is_active).await?;
+                if !stopped {
+                    let key = structure_key(id);
+                    stopped = if is_active && bytes.is_empty() {
+                        visitor.visit_empty_active(&key)?
+                    } else {
+                        visit_structure(&bytes, &key, decoder, order, visitor)?
+                    };
+                }
+            }
+
+            let owner = Arc::new(OwnerToken);
+            let storage = FileAppendLog {
+                root: this.root,
+                layout: this.layout,
+                active_id: AtomicI64::new(active_atomic),
+                owner: Arc::clone(&owner),
+                operation: Arc::new(async_lock::Mutex::new(())),
+                namespace: this.namespace,
+            };
+            let recovered_closed = recovered_ids
+                .into_iter()
+                .map(|structure_id| FileClosed {
+                    owner: Arc::clone(&owner),
+                    structure_id,
+                    structure_key: structure_key(structure_id),
+                })
+                .collect();
+            Ok(BuildResult {
+                storage,
+                recovered_closed,
+            })
         }
-        if options.durable {
-            file.flush(FileFlushMode::DataAndMetadata).await?;
-        }
-        let size = file.byte_len().await?;
-        guard.disarm();
-        Ok(size)
+        .await
     }
-    .await
 }
 
-pub(super) async fn append_stream<'a, L, S, B>(
-    this: &'a FileAppendLog<L>,
-    stream: S,
-    options: crate::AppendOptions,
-) -> pi_result::Result<u64>
-where
-    L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
-    S: Stream<Item = pi_result::Result<B>> + Send + 'a,
-    B: pi_async_fs::DetachableWriteBuffer + Send + 'a,
-    B::Detached: Send,
-    B::Recovery: Send + 'a,
-{
-    async {
-        let operation = Arc::clone(&this.operation);
-        let lease = Arc::new(OperationLease {
-            _guard: operation.lock_arc().await,
-        });
-        this.ensure_ready().await?;
-        let mut stream = std::pin::pin!(stream);
-        let first = loop {
-            match std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await {
-                Some(Ok(block)) if !block.as_ref().is_empty() => break block,
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(error),
-                None => return Err(kind_error(pi_result::ErrorKind::InvalidInput)),
-            }
-        };
-        let path = this.active_path()?;
-        let mut file = this.open_active_append(&path).await?;
-        let first = GuardedWriteBuffer {
-            buffer: first,
-            lease: Arc::clone(&lease),
-        };
-        let mut guard = AppendCommitGuard::new(&this.active_id);
-        if let Err(failure) = file.append(first).await {
-            return Err(failure.into_parts().0);
-        }
-        while let Some(item) =
-            std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await
-        {
-            let block = item?;
+impl<L> FileAppendLog<L> {
+    pub(super) async fn append_inner<'a, B>(
+        this: &'a FileAppendLog<L>,
+        block: B,
+        options: crate::AppendOptions,
+    ) -> pi_result::Result<u64>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
+        B: pi_async_fs::DetachableWriteBuffer + Send + 'a,
+        B::Detached: Send,
+        B::Recovery: Send + 'a,
+    {
+        async {
             if block.as_ref().is_empty() {
-                continue;
+                return Err(kind_error(pi_result::ErrorKind::InvalidInput));
             }
-            let block = GuardedWriteBuffer {
+            let operation = Arc::clone(&this.operation);
+            let lease = Arc::new(OperationLease {
+                _guard: operation.lock_arc().await,
+            });
+            this.ensure_ready().await?;
+            let path = this.active_path()?;
+            let mut file = this.open_active_append(&path).await?;
+            let mut guard = AppendCommitGuard::new(&this.active_id);
+            let guarded = GuardedWriteBuffer {
                 buffer: block,
                 lease: Arc::clone(&lease),
             };
-            if let Err(failure) = file.append(block).await {
+            if let Err(failure) = file.append(guarded).await {
                 return Err(failure.into_parts().0);
             }
+            if options.durable {
+                file.flush(FileFlushMode::DataAndMetadata).await?;
+            }
+            let size = file.byte_len().await?;
+            guard.disarm();
+            Ok(size)
         }
-        if options.durable {
+        .await
+    }
+
+    pub(super) async fn append_stream_inner<'a, S, B>(
+        this: &'a FileAppendLog<L>,
+        stream: S,
+        options: crate::AppendOptions,
+    ) -> pi_result::Result<u64>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
+        S: Stream<Item = pi_result::Result<B>> + Send + 'a,
+        B: pi_async_fs::DetachableWriteBuffer + Send + 'a,
+        B::Detached: Send,
+        B::Recovery: Send + 'a,
+    {
+        async {
+            let operation = Arc::clone(&this.operation);
+            let lease = Arc::new(OperationLease {
+                _guard: operation.lock_arc().await,
+            });
+            this.ensure_ready().await?;
+            let mut stream = std::pin::pin!(stream);
+            let first = loop {
+                match std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await {
+                    Some(Ok(block)) if !block.as_ref().is_empty() => break block,
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(error),
+                    None => return Err(kind_error(pi_result::ErrorKind::InvalidInput)),
+                }
+            };
+            let path = this.active_path()?;
+            let mut file = this.open_active_append(&path).await?;
+            let first = GuardedWriteBuffer {
+                buffer: first,
+                lease: Arc::clone(&lease),
+            };
+            let mut guard = AppendCommitGuard::new(&this.active_id);
+            if let Err(failure) = file.append(first).await {
+                return Err(failure.into_parts().0);
+            }
+            while let Some(item) =
+                std::future::poll_fn(|context| stream.as_mut().poll_next(context)).await
+            {
+                let block = item?;
+                if block.as_ref().is_empty() {
+                    continue;
+                }
+                let block = GuardedWriteBuffer {
+                    buffer: block,
+                    lease: Arc::clone(&lease),
+                };
+                if let Err(failure) = file.append(block).await {
+                    return Err(failure.into_parts().0);
+                }
+            }
+            if options.durable {
+                file.flush(FileFlushMode::DataAndMetadata).await?;
+            }
+            let size = file.byte_len().await?;
+            guard.disarm();
+            Ok(size)
+        }
+        .await
+    }
+
+    pub(super) async fn rotate_inner(
+        this: &FileAppendLog<L>,
+    ) -> pi_result::Result<Option<FileClosed>>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
+    {
+        // 与追加共用操作锁，整个刷新、创建和发布过程不能与同 owner 的写入交错。
+        let _operation = this.operation.lock().await;
+        this.ensure_ready().await?;
+        let active_id = this.active_id()?;
+        let active_path = this.active_path()?;
+        let length = async {
+            let mut file = this.open_active_append(&active_path).await?;
             file.flush(FileFlushMode::DataAndMetadata).await?;
+            file.byte_len().await
         }
-        let size = file.byte_len().await?;
-        guard.disarm();
-        Ok(size)
-    }
-    .await
-}
-
-pub(super) async fn rotate<L>(this: &FileAppendLog<L>) -> pi_result::Result<Option<FileClosed>>
-where
-    L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
-{
-    // 与追加共用操作锁，整个刷新、创建和发布过程不能与同 owner 的写入交错。
-    let _operation = this.operation.lock().await;
-    this.ensure_ready().await?;
-    let active_id = this.active_id()?;
-    let active_path = this.active_path()?;
-    let length = async {
-        let mut file = this.open_active_append(&active_path).await?;
-        file.flush(FileFlushMode::DataAndMetadata).await?;
-        file.byte_len().await
-    }
-    .await;
-    let length = match length {
-        Ok(length) => length,
-        Err(error) => {
-            this.invalidate();
-            return Err(error);
-        }
-    };
-    // 即使当前身份已到上限，空结构也无需分配下一身份；仍先完成刷新屏障。
-    if length == 0 {
-        return Ok(None);
-    }
-
-    let next_id = active_id
-        .checked_add(1)
-        .ok_or_else(|| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
-    // 此校验先检查后端正 i64 范围，再调用 Layout 能力，最后才执行无 Result 命名。
-    // 耗尽或布局预检失败尚未创建文件，不改变 owner 的可用状态。
-    validate_layout_paths_for_id(&this.root, &this.layout, next_id)?;
-    let next_atomic =
-        i64::try_from(next_id).map_err(|_| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
-    let next_path = this.layout.segment_name(&next_id);
-    match create_new(&this.namespace, &next_path, FileAccessMode::Append).await {
-        CreateOutcome::Created(mut file) => {
-            if let Err(error) = file.flush(FileFlushMode::DataAndMetadata).await {
+        .await;
+        let length = match length {
+            Ok(length) => length,
+            Err(error) => {
                 this.invalidate();
                 return Err(error);
             }
-            // 最后一个 await 已完成；同步发布 active 并返回绑定本 owner 的精确旧身份。
-            // 不添加取消 guard：创建或刷新期间取消仍保留原有的不确定结果语义。
-            this.active_id.store(next_atomic, Ordering::Release);
-            Ok(Some(FileClosed {
-                owner: Arc::clone(&this.owner),
-                structure_id: active_id,
-                structure_key: structure_key(active_id),
-            }))
-        }
-        CreateOutcome::Failed { error, .. } => {
-            // 保留底层错误及原失效语义，不覆盖冲突目标，也不回滚可能已创建的资源。
-            this.invalidate();
-            Err(error)
-        }
-    }
-}
-
-pub(super) async fn archive<L>(
-    this: &FileAppendLog<L>,
-    closed: FileClosed,
-    prefix: Option<&str>,
-    suffix: Option<&str>,
-) -> pi_result::Result<()>
-where
-    L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
-{
-    // 与追加和轮转串行；授权失败不能触发布局命名，也不能使本 owner 失效。
-    let _operation = this.operation.lock().await;
-    if !Arc::ptr_eq(&this.owner, &closed.owner) {
-        return Err(kind_error(pi_result::ErrorKind::InvalidInput));
-    }
-    if this.active_id()? == closed.structure_id {
-        return Err(kind_error(pi_result::ErrorKind::InvalidInput));
-    }
-    validate_layout_paths_for_id(&this.root, &this.layout, closed.structure_id)?;
-    let source = this.layout.segment_name(&closed.structure_id);
-    let target = this
-        .layout
-        .archive_name_with_affixes(&closed.structure_id, prefix, suffix)?;
-    validate_direct_path(&this.root, &target)?;
-
-    let source_exists = this.namespace.try_exists(&source).await?;
-    // 同路径成功只表示源存在，不改变名称、恢复分类或稳定 key。
-    if source == target {
-        return if source_exists {
-            Ok(())
-        } else {
-            Err(kind_error(pi_result::ErrorKind::NotFound))
         };
-    }
-    let target_exists = this.namespace.try_exists(&target).await?;
-    match (source_exists, target_exists) {
-        (true, true) => Err(kind_error(pi_result::ErrorKind::Conflict)),
-        (false, false) => Err(kind_error(pi_result::ErrorKind::NotFound)),
-        // 只检查本组参数目标；不搜索其它修饰名，也不比较文件内容。
-        (false, true) => Ok(()),
-        (true, false) => match this.namespace.rename(&source, &target).await {
-            Ok(()) => Ok(()),
-            Err(failure) => {
-                let (error, evidence) = failure.into_parts();
-                // 明确提交证据优先于收尾错误；未知结果不伪装成功或自动重试。
-                // rename 不证明父目录掉电耐久，也不进行反向补偿。
-                match evidence {
-                    pi_async_fs::RenameCommitEvidence::RenamedByOperation => Ok(()),
-                    _ => Err(error),
+        // 即使当前身份已到上限，空结构也无需分配下一身份；仍先完成刷新屏障。
+        if length == 0 {
+            return Ok(None);
+        }
+
+        let next_id = active_id
+            .checked_add(1)
+            .ok_or_else(|| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
+        // 此校验先检查后端正 i64 范围，再调用 Layout 能力，最后才执行无 Result 命名。
+        // 耗尽或布局预检失败尚未创建文件，不改变 owner 的可用状态。
+        validate_layout_paths_for_id(&this.root, &this.layout, next_id)?;
+        let next_atomic = i64::try_from(next_id)
+            .map_err(|_| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
+        let next_path = this.layout.segment_name(&next_id);
+        match create_new(&this.namespace, &next_path, FileAccessMode::Append).await {
+            CreateOutcome::Created(mut file) => {
+                if let Err(error) = file.flush(FileFlushMode::DataAndMetadata).await {
+                    this.invalidate();
+                    return Err(error);
                 }
+                // 最后一个 await 已完成；同步发布 active 并返回绑定本 owner 的精确旧身份。
+                // 不添加取消 guard：创建或刷新期间取消仍保留原有的不确定结果语义。
+                this.active_id.store(next_atomic, Ordering::Release);
+                Ok(Some(FileClosed {
+                    owner: Arc::clone(&this.owner),
+                    structure_id: active_id,
+                    structure_key: structure_key(active_id),
+                }))
             }
-        },
+            CreateOutcome::Failed { error, .. } => {
+                // 保留底层错误及原失效语义，不覆盖冲突目标，也不回滚可能已创建的资源。
+                this.invalidate();
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) async fn archive_inner(
+        this: &FileAppendLog<L>,
+        closed: FileClosed,
+        prefix: Option<&str>,
+        suffix: Option<&str>,
+    ) -> pi_result::Result<()>
+    where
+        L: Layout<StructureId = u64, Name = PathBuf> + Clone + Send + Sync,
+    {
+        // 与追加和轮转串行；授权失败不能触发布局命名，也不能使本 owner 失效。
+        let _operation = this.operation.lock().await;
+        if !Arc::ptr_eq(&this.owner, &closed.owner) {
+            return Err(kind_error(pi_result::ErrorKind::InvalidInput));
+        }
+        if this.active_id()? == closed.structure_id {
+            return Err(kind_error(pi_result::ErrorKind::InvalidInput));
+        }
+        validate_layout_paths_for_id(&this.root, &this.layout, closed.structure_id)?;
+        let source = this.layout.segment_name(&closed.structure_id);
+        let target = this
+            .layout
+            .archive_name_with_affixes(&closed.structure_id, prefix, suffix)?;
+        validate_direct_path(&this.root, &target)?;
+
+        let source_exists = this.namespace.try_exists(&source).await?;
+        // 同路径成功只表示源存在，不改变名称、恢复分类或稳定 key。
+        if source == target {
+            return if source_exists {
+                Ok(())
+            } else {
+                Err(kind_error(pi_result::ErrorKind::NotFound))
+            };
+        }
+        let target_exists = this.namespace.try_exists(&target).await?;
+        match (source_exists, target_exists) {
+            (true, true) => Err(kind_error(pi_result::ErrorKind::Conflict)),
+            (false, false) => Err(kind_error(pi_result::ErrorKind::NotFound)),
+            // 只检查本组参数目标；不搜索其它修饰名，也不比较文件内容。
+            (false, true) => Ok(()),
+            (true, false) => match this.namespace.rename(&source, &target).await {
+                Ok(()) => Ok(()),
+                Err(failure) => {
+                    let (error, evidence) = failure.into_parts();
+                    // 明确提交证据优先于收尾错误；未知结果不伪装成功或自动重试。
+                    // rename 不证明父目录掉电耐久，也不进行反向补偿。
+                    match evidence {
+                        pi_async_fs::RenameCommitEvidence::RenamedByOperation => Ok(()),
+                        _ => Err(error),
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -738,6 +1009,96 @@ impl MappedSegment<'_> {
         }
     }
 
+    // 与 recover 共用映射、预检和修尾顺序；差异是交付改为异步流式回调。
+    async fn recover_streaming<D: BlockDecoder, V: StreamingLogVisitor>(
+        &self,
+        decoder: &D,
+        order: ReadOrder,
+        visitor: Option<&mut V>,
+    ) -> pi_result::Result<bool> {
+        use crate::scan::{BlockScanner, TailMode};
+
+        let file = self
+            .namespace
+            .open(&self.path.to_path_buf(), FileAccessMode::ReadMmap)
+            .await?;
+        let original_len = file.byte_len().await?;
+        if original_len == 0 {
+            return self.visit_empty_streaming(visitor).await;
+        }
+        let mapping = self.access.map(&file, original_len).await?;
+        let tail = if self.active {
+            TailMode::RecoverActive
+        } else {
+            TailMode::Strict
+        };
+        let scanner = BlockScanner::new(decoder, mapping.as_bytes(), order, tail)?;
+        let valid_end = scanner.boundary().valid_end;
+        if valid_end == mapping.as_bytes().len() {
+            return self.deliver_streaming(scanner, visitor).await;
+        }
+
+        // Windows 截断前必须释放映射，且后续回调只能读取截断后的有效范围。
+        drop(mapping);
+        drop(file);
+        let recovered_len = u64::try_from(valid_end)
+            .map_err(|_| kind_error(pi_result::ErrorKind::ResourceExhausted))?;
+        truncate_structure(self.namespace, self.path, original_len, recovered_len).await?;
+        if recovered_len == 0 {
+            return self.visit_empty_streaming(visitor).await;
+        }
+        if visitor.is_none() {
+            return Ok(false);
+        }
+        let file = self
+            .namespace
+            .open(&self.path.to_path_buf(), FileAccessMode::ReadMmap)
+            .await?;
+        if file.byte_len().await? != recovered_len {
+            return Err(kind_error(pi_result::ErrorKind::Conflict));
+        }
+        let mapping = self.access.map(&file, recovered_len).await?;
+        let scanner = BlockScanner::new(decoder, mapping.as_bytes(), order, TailMode::Strict)?;
+        self.deliver_streaming(scanner, visitor).await
+    }
+
+    async fn visit_empty_streaming<V: StreamingLogVisitor>(
+        &self,
+        visitor: Option<&mut V>,
+    ) -> pi_result::Result<bool> {
+        match visitor {
+            Some(visitor) if self.active => visitor.visit_empty_active(&self.key).await,
+            _ => Ok(false),
+        }
+    }
+
+    async fn deliver_streaming<D: BlockDecoder, V: StreamingLogVisitor>(
+        &self,
+        mut scanner: crate::scan::BlockScanner<'_, D>,
+        visitor: Option<&mut V>,
+    ) -> pi_result::Result<bool> {
+        let Some(visitor) = visitor else {
+            return Ok(false);
+        };
+        let end = scanner.boundary().valid_end;
+        while let Some(located) = scanner.next_block()? {
+            let block = located.block;
+            let context = BlockVisitContext {
+                structure_key: &self.key,
+                block_seq: block.block_seq(),
+                is_first_in_structure: located.offset == 0,
+                is_last_in_structure: located.offset + block.encoded_len() == end,
+            };
+            // 扫描已按当前段策略校验此块，无需再读余量。
+            let mut reader = MappedBlockReader::new(block.payload());
+            let pending = visitor.decode_block(context, &mut reader).await?;
+            if visitor.commit_block(pending).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn deliver<D: BlockDecoder, V: AppendLogVisitor>(
         &self,
         mut scanner: crate::scan::BlockScanner<'_, D>,
@@ -752,6 +1113,7 @@ impl MappedSegment<'_> {
                 located.block.encoded(),
                 BlockVisitContext {
                     structure_key: &self.key,
+                    block_seq: located.block.block_seq(),
                     is_first_in_structure: located.offset == 0,
                     is_last_in_structure: located.offset + located.block.encoded_len() == end,
                 },
@@ -763,13 +1125,41 @@ impl MappedSegment<'_> {
     }
 }
 
+/// 当前日志块 payload 的只读视图；读取只复制到调用方缓冲，不接触文件或映射状态。
+struct MappedBlockReader<'a> {
+    // 已按当前段策略完成校验的块 payload，来自本次恢复的稳定映射。
+    payload: &'a [u8],
+    // 已交付字节数，保持不超过 payload 长度。
+    cursor: usize,
+}
+
+impl<'a> MappedBlockReader<'a> {
+    fn new(payload: &'a [u8]) -> Self {
+        Self { payload, cursor: 0 }
+    }
+}
+
+impl StreamingBlockReader for MappedBlockReader<'_> {
+    fn read<'b>(
+        &'b mut self,
+        buf: &'b mut [u8],
+    ) -> impl core::future::Future<Output = pi_result::Result<usize>> + Send + 'b {
+        // 切片复制在单次 poll 内完成，不存在可被取消的在途读取，也不推进越过块尾。
+        let remaining = &self.payload[self.cursor..];
+        let read_len = remaining.len().min(buf.len());
+        buf[..read_len].copy_from_slice(&remaining[..read_len]);
+        self.cursor += read_len;
+        core::future::ready(Ok(read_len))
+    }
+}
+
 // build 调用方必须独占 namespace；EOF 与长度复核只检测意外受管变化，不能防御
 // 不合作的同长度路径替换。Truncate 资源由 pi_async_fs 绑定打开时的稳定身份。
-async fn read_structure<D: BlockDecoder>(
+async fn read_structure<B: AsRef<[u8]> + Clone + Send + Sync + 'static>(
     // 本地文件资源范围与 I/O 语境，不提供跨 owner 协调。
     namespace: &LocalFileNamespace,
     path: &Path,
-    decoder: &D,
+    decoder: &RecoveryDecoder<'_, B>,
     active: bool,
 ) -> pi_result::Result<Vec<u8>> {
     let mut file = namespace
@@ -789,6 +1179,13 @@ async fn read_structure<D: BlockDecoder>(
         return Err(kind_error(pi_result::ErrorKind::Conflict));
     }
 
+    if !active && matches!(decoder, RecoveryDecoder::Skip(_)) {
+        // 关闭段 Skip 直接预检整段，避免用候选尾界截短输入。
+        use crate::scan::{BlockScanner, TailMode};
+        BlockScanner::new(decoder, &bytes, ReadOrder::Forward, TailMode::Strict)?;
+        return Ok(bytes);
+    }
+
     let boundary = match decoder.find_last_complete(&bytes)? {
         Some(end) => end,
         None if bytes.is_empty() => return Ok(bytes),
@@ -798,7 +1195,7 @@ async fn read_structure<D: BlockDecoder>(
     if boundary > bytes.len() {
         return Err(kind_error(pi_result::ErrorKind::Corrupted));
     }
-    // 先严格验证将保留的连续前缀，不能在发现中间损坏之前就截断文件。
+    // 先验证连续前缀；活动段必须在截断前发现中间损坏。
     validate_structure(&bytes[..boundary], decoder)?;
     if boundary < bytes.len() {
         if !active {
@@ -858,15 +1255,6 @@ async fn create_new(
     }
 }
 
-struct Discovered {
-    // Some(id) 为已发现的最大 segment ID，即活动结构；None 表示没有发现 segment。
-    active_id: Option<u64>,
-    // 按 ID 递增的未归档已封闭结构，不含 active。
-    closed_ids: Vec<u64>,
-    // 已发现 segment 最大 ID；归档名称不参加分配。
-    max_id: u64,
-}
-
 fn validate_structure<D: BlockDecoder>(bytes: &[u8], decoder: &D) -> pi_result::Result<()> {
     let mut offset = 0;
     while offset < bytes.len() {
@@ -900,13 +1288,13 @@ where
         let next_offset = offset
             .checked_add(decoded.encoded_len())
             .ok_or_else(|| kind_error(pi_result::ErrorKind::Corrupted))?;
-        ranges.push((offset, next_offset));
+        ranges.push((offset, next_offset, decoded.block_seq()));
         offset = next_offset;
     }
     if matches!(order, ReadOrder::Backward) {
         ranges.reverse();
     }
-    for (index, (start, end)) in ranges.iter().enumerate() {
+    for (index, &(start, end, block_seq)) in ranges.iter().enumerate() {
         let is_backward = matches!(order, ReadOrder::Backward);
         let is_first = if is_backward {
             index + 1 == ranges.len()
@@ -919,9 +1307,10 @@ where
             index + 1 == ranges.len()
         };
         if visitor.visit(
-            &bytes[*start..*end],
+            &bytes[start..end],
             BlockVisitContext {
                 structure_key,
+                block_seq,
                 is_first_in_structure: is_first,
                 is_last_in_structure: is_last,
             },

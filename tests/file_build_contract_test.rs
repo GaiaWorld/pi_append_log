@@ -4,6 +4,34 @@
 #[path = "support/file_build_contract_test_inner.rs"]
 mod file_build_contract_test_inner;
 
+/// 契约：CRC-02 / 正反向恢复时仅关闭段可忽略 CRC。
+/// @api:src/file.rs
+/// @impl:src/file_inner.rs
+/// @kind: contract
+#[tokio::test]
+async fn closed_segment_crc_across_recovery_entry_points() {
+    file_build_contract_test_inner::closed_segment_crc_across_recovery_entry_points().await;
+}
+
+/// 契约：CRC-02 / Skip 在三个入口恢复内嵌 V1 块，普通 Verify 保留原有尾界检查。
+/// @api:src/file.rs
+/// @impl:src/file_inner.rs
+/// @kind: contract
+#[tokio::test]
+async fn closed_segment_with_nested_v1_block_recovers_across_entry_points() {
+    file_build_contract_test_inner::closed_segment_with_nested_v1_block_recovers_across_entry_points()
+        .await;
+}
+
+/// 契约：CRC-02 / 使用自定义 decoder 声明的能力，或在 I/O 前拒绝。
+/// @api:src/file.rs
+/// @impl:src/file_inner.rs
+/// @kind: contract
+#[tokio::test]
+async fn custom_crc_capability_controls_closed_recovery() {
+    file_build_contract_test_inner::custom_crc_capability_controls_closed_recovery().await;
+}
+
 #[tokio::test]
 async fn recovery_does_not_truncate_valid_tail_above_configured_limit() {
     file_build_contract_test_inner::recovery_does_not_truncate_valid_tail_above_configured_limit()
@@ -20,6 +48,47 @@ async fn mmap_recovers_large_blocks_and_repairs_tail_before_delivery() {
 async fn mmap_checks_corruption_and_repairs_active_after_visitor_stop() {
     file_build_contract_test_inner::mmap_checks_corruption_and_repairs_active_after_visitor_stop()
         .await;
+}
+
+#[tokio::test]
+async fn streaming_empty_build_notifies_once_and_appends() {
+    file_build_contract_test_inner::streaming_empty_build_notifies_once_and_appends().await;
+}
+
+#[tokio::test]
+async fn streaming_delivers_segments_and_blocks_in_order() {
+    file_build_contract_test_inner::streaming_delivers_segments_and_blocks_in_order().await;
+}
+
+#[tokio::test]
+async fn streaming_closed_corruption_delivers_no_block_of_that_segment() {
+    file_build_contract_test_inner::streaming_closed_corruption_delivers_no_block_of_that_segment()
+        .await;
+}
+
+#[tokio::test]
+async fn streaming_repairs_active_tail_before_delivery() {
+    file_build_contract_test_inner::streaming_repairs_active_tail_before_delivery().await;
+}
+
+#[tokio::test]
+async fn streaming_stop_skips_unread_closed_but_recovers_active() {
+    file_build_contract_test_inner::streaming_stop_skips_unread_closed_but_recovers_active().await;
+}
+
+#[tokio::test]
+async fn streaming_callback_failures_do_not_commit_failed_block() {
+    file_build_contract_test_inner::streaming_callback_failures_do_not_commit_failed_block().await;
+}
+
+#[tokio::test]
+async fn streaming_matches_build_mmap_orders_for_same_input() {
+    file_build_contract_test_inner::streaming_matches_build_mmap_orders_for_same_input().await;
+}
+
+#[tokio::test]
+async fn mmap_delivery_decode_failure_keeps_prior_callbacks() {
+    file_build_contract_test_inner::mmap_delivery_decode_failure_keeps_prior_callbacks().await;
 }
 
 /// 契约：AL-03 / FileAppendLogBuilder::build / Layout::validate_structure_id

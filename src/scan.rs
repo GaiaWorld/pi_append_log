@@ -52,6 +52,8 @@ pub struct BlockScanner<'a, D: BlockDecoder> {
 }
 
 impl<'a, D: BlockDecoder> BlockScanner<'a, D> {
+    /// # 用途
+    ///
     /// 按 decoder/order 扫描单段稳定 input；tail 为活动恢复时可丢弃损坏末块/半写/垃圾。
     /// 返回借用扫描器；损坏返回错误、不改写输入、不执行 I/O。
     /// 构造先严格验证有效前缀；RecoverActive 无完整块时有效长度为 0。
@@ -66,9 +68,11 @@ impl<'a, D: BlockDecoder> BlockScanner<'a, D> {
         // 设计已确认：严格模式使用整个输入；活动模式复用
         // find_last_complete 找候选尾界，再严格验证连续前缀，不能掩盖中间损坏；
         // 固定有效范围，不截断文件；遍历不分配全量块位置数组。
-        scan_inner::new(decoder, input, order, tail)
+        Self::new_inner(decoder, input, order, tail)
     }
 
+    /// # 用途
+    ///
     /// 返回下一完整块及其输入相对位置；耗尽返回 None，损坏返回错误。
     /// Forward 复用 decode_forward，Backward 复用 decode_backward，不复制 payload。
     /// 首次错误不推进游标，不探测新边界或跳过坏块；耗尽后重复返回 None。
@@ -76,11 +80,13 @@ impl<'a, D: BlockDecoder> BlockScanner<'a, D> {
     pub fn next_block(&mut self) -> pi_result::Result<Option<LocatedBlock<'a>>> {
         // 设计已确认：按方向解码剩余范围首/尾块 → 计算原输入相对偏移；
         // 仅在成功后推进剩余边界；不以再次探测尾部的方式跳过中间损坏。
-        scan_inner::next_block(self)
+        self.next_block_inner()
     }
 
+    /// # 用途
+    ///
     /// 返回扫描有效边界；只描述字节前缀，不意味着磁盘已截断或持久化。
     pub fn boundary(&self) -> ScanBoundary {
-        scan_inner::boundary(self)
+        self.boundary
     }
 }

@@ -1,8 +1,9 @@
 //! AL-03；公共契约 src/file.rs、src/storage.rs；不导入生产芯。
-use pi_append_log::file::{DefaultFileLayout, FileAppendLogBuilder};
+use pi_append_log::file::{ClosedSegmentCrc, DefaultFileLayout, FileAppendLogBuilder};
 use pi_append_log::{
-    AppendLog, AppendLogBuilder, AppendLogVisitor, AppendOptions, BlockEncoder, BlockVisitContext,
-    ClosedStructure, DefaultBlockCodec, Layout, ReadOrder,
+    AppendLog, AppendLogBuilder, AppendLogVisitor, AppendOptions, BlockDecoder, BlockEncoder,
+    BlockVisitContext, ClosedStructure, CrcSkippableBlockDecoder, DecodedBlock, DefaultBlockCodec,
+    Layout, ReadOrder, StreamingAppendLogBuilder, StreamingBlockReader, StreamingLogVisitor,
 };
 use pi_result::{ClassifyErrorKind, ErrorKind, Result};
 use std::fs;
@@ -94,13 +95,14 @@ pub async fn mmap_recovers_large_blocks_and_repairs_tail_before_delivery() {
     struct MmapVisitor<'a> {
         active: &'a Path,
         valid_len: u64,
-        records: Vec<(usize, bool, bool)>,
+        records: Vec<(u64, usize, bool, bool)>,
     }
     impl AppendLogVisitor for MmapVisitor<'_> {
         fn visit(&mut self, bytes: &[u8], ctx: BlockVisitContext<'_>) -> Result<bool> {
             assert_eq!(fs::metadata(self.active).unwrap().len(), self.valid_len);
             assert_eq!(ctx.structure_key, "00000001");
             self.records.push((
+                ctx.block_seq,
                 bytes.len(),
                 ctx.is_first_in_structure,
                 ctx.is_last_in_structure,
@@ -130,7 +132,7 @@ pub async fn mmap_recovers_large_blocks_and_repairs_tail_before_delivery() {
         // SAFETY: This test alone owns the sandbox; the visitor only reads metadata.
         let result =
             unsafe { builder(&root).build_mmap(&codec, order, &mut visitor).await }.unwrap();
-        let mut expected = [(small.len(), true, false), (big.len(), false, true)];
+        let mut expected = [(1, small.len(), true, false), (2, big.len(), false, true)];
         if order == ReadOrder::Backward {
             expected.reverse();
         }
@@ -193,11 +195,13 @@ pub async fn mmap_checks_corruption_and_repairs_active_after_visitor_stop() {
 #[derive(Default)]
 struct Visitor {
     records: Vec<(Vec<u8>, String, bool, bool)>,
+    sequences: Vec<u64>,
     stop: bool,
     fail: bool,
 }
 impl AppendLogVisitor for Visitor {
     fn visit(&mut self, bytes: &[u8], ctx: BlockVisitContext<'_>) -> Result<bool> {
+        self.sequences.push(ctx.block_seq);
         self.records.push((
             bytes.to_vec(),
             ctx.structure_key.to_owned(),
@@ -737,6 +741,11 @@ pub async fn recovery_orders_blocks_and_ignores_archives() {
             expected.reverse();
         }
         assert_eq!(visitor.records, expected);
+        let sequences = match order {
+            ReadOrder::Forward => [1, 2, 3, 4],
+            ReadOrder::Backward => [4, 3, 2, 1],
+        };
+        assert_eq!(visitor.sequences, sequences);
         assert_eq!(built.recovered_closed.len(), 1);
         assert_eq!(built.recovered_closed[0].structure_key(), "00000001");
         built
@@ -832,20 +841,655 @@ pub async fn closed_corruption_fails_without_repair() {
             let bytes = [block(1), tail].concat();
             fs::write(&closed, &bytes).unwrap();
             fs::write(root.join("00000003"), block(4)).unwrap();
-            error_kind(
-                builder(&root)
-                    .build(
-                        &DefaultBlockCodec::default(),
-                        order,
-                        &mut Visitor::default(),
-                    )
-                    .await,
-                ErrorKind::Corrupted,
-            );
-            assert_eq!(fs::read(closed).unwrap(), bytes);
+            let codec = DefaultBlockCodec::default();
+            for mmap in [false, true] {
+                let mut visitor = Visitor::default();
+                let builder = builder(&root);
+                let result = if mmap {
+                    // SAFETY: This test alone owns the sandbox until build returns.
+                    unsafe { builder.build_mmap(&codec, order, &mut visitor).await }
+                } else {
+                    builder.build(&codec, order, &mut visitor).await
+                };
+                error_kind(result, ErrorKind::Corrupted);
+                assert!(!visitor.records.iter().any(|record| record.1 == "00000001"));
+                assert_eq!(fs::read(&closed).unwrap(), bytes);
+            }
         }
     }
 }
+
+pub async fn mmap_delivery_decode_failure_keeps_prior_callbacks() {
+    struct FailingDecoder {
+        codec: DefaultBlockCodec,
+        delivered: Arc<AtomicU64>,
+        fail_seq: u64,
+    }
+
+    impl FailingDecoder {
+        fn check<'a>(&self, block: DecodedBlock<'a>) -> Result<DecodedBlock<'a>> {
+            if self.delivered.load(Ordering::Relaxed) != 0 && block.block_seq() == self.fail_seq {
+                return Err(pi_result::error_stack::Report::new(ErrorKind::Corrupted));
+            }
+            Ok(block)
+        }
+    }
+
+    impl BlockDecoder for FailingDecoder {
+        type Block = Vec<u8>;
+
+        fn decode_forward<'a>(&self, input: &'a [u8]) -> Result<DecodedBlock<'a>> {
+            self.check(self.codec.decode_forward(input)?)
+        }
+
+        fn decode_backward<'a>(&self, input: &'a [u8]) -> Result<DecodedBlock<'a>> {
+            self.check(self.codec.decode_backward(input)?)
+        }
+
+        fn find_last_complete(&self, input: &[u8]) -> Result<Option<usize>> {
+            self.codec.find_last_complete(input)
+        }
+    }
+
+    struct FirstDelivery(Arc<AtomicU64>);
+
+    impl AppendLogVisitor for FirstDelivery {
+        fn visit(&mut self, _bytes: &[u8], ctx: BlockVisitContext<'_>) -> Result<bool> {
+            assert_eq!(ctx.structure_key, "00000001");
+            assert_eq!(self.0.swap(ctx.block_seq, Ordering::Relaxed), 0);
+            Ok(false)
+        }
+    }
+
+    for order in orders() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        let closed = root.join("00000001");
+        let original = [block(1), block(2)].concat();
+        fs::write(&closed, &original).unwrap();
+        fs::write(root.join("00000002"), []).unwrap();
+        let delivered = Arc::new(AtomicU64::new(0));
+        let mut visitor = FirstDelivery(Arc::clone(&delivered));
+        let (first_seq, fail_seq) = match order {
+            ReadOrder::Forward => (1, 2),
+            ReadOrder::Backward => (2, 1),
+        };
+        let decoder = FailingDecoder {
+            codec: DefaultBlockCodec::default(),
+            delivered: Arc::clone(&delivered),
+            fail_seq,
+        };
+        // SAFETY: Only this test owns the files; the callbacks do not touch them.
+        let result = unsafe {
+            builder(&root)
+                .build_mmap(&decoder, order, &mut visitor)
+                .await
+        };
+        error_kind(result, ErrorKind::Corrupted);
+        assert_eq!(delivered.load(Ordering::Relaxed), first_seq);
+        assert_eq!(fs::read(&closed).unwrap(), original);
+    }
+}
+
+struct RecordingStreaming {
+    blocks: Vec<(String, u64, bool, bool, Vec<u8>)>,
+    empties: Vec<String>,
+    stop_after: Option<usize>,
+    fail_decode_seq: Option<u64>,
+    fail_commit_seq: Option<u64>,
+}
+
+impl Default for RecordingStreaming {
+    fn default() -> Self {
+        Self {
+            blocks: Vec::new(),
+            empties: Vec::new(),
+            stop_after: None,
+            fail_decode_seq: None,
+            fail_commit_seq: None,
+        }
+    }
+}
+
+impl StreamingLogVisitor for RecordingStreaming {
+    type Pending = (String, u64, bool, bool, Vec<u8>);
+
+    async fn decode_block<'a, R>(
+        &'a mut self,
+        context: BlockVisitContext<'a>,
+        reader: &'a mut R,
+    ) -> Result<Self::Pending>
+    where
+        R: StreamingBlockReader + 'a,
+    {
+        if self.fail_decode_seq == Some(context.block_seq) {
+            return Err(pi_result::error_stack::Report::new(ErrorKind::InvalidState));
+        }
+        // 故意用小缓冲读取，验证短读、块内正序与逻辑块尾。
+        let mut payload = Vec::new();
+        let mut chunk = [0_u8; 3];
+        loop {
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            assert!(read <= chunk.len());
+            payload.extend_from_slice(&chunk[..read]);
+        }
+        Ok((
+            context.structure_key.to_string(),
+            context.block_seq,
+            context.is_first_in_structure,
+            context.is_last_in_structure,
+            payload,
+        ))
+    }
+
+    async fn commit_block(&mut self, pending: Self::Pending) -> Result<bool> {
+        if self.fail_commit_seq == Some(pending.1) {
+            return Err(pi_result::error_stack::Report::new(ErrorKind::InvalidInput));
+        }
+        self.blocks.push(pending);
+        Ok(self
+            .stop_after
+            .is_some_and(|limit| self.blocks.len() >= limit))
+    }
+
+    async fn visit_empty_active<'a>(&'a mut self, structure_key: &'a str) -> Result<bool> {
+        self.empties.push(structure_key.to_string());
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecoveryEntry {
+    Buffered,
+    Mmap,
+    Streaming,
+}
+
+#[derive(Debug, PartialEq)]
+struct CrcRecovery {
+    result: std::result::Result<(), ErrorKind>,
+    blocks: Vec<(String, u64, Vec<u8>)>,
+    empties: Vec<String>,
+    closed: Vec<u8>,
+    active: Vec<u8>,
+}
+
+async fn recover_crc_case(
+    entry: RecoveryEntry,
+    order: ReadOrder,
+    policy: ClosedSegmentCrc,
+    closed: &[u8],
+    active: &[u8],
+) -> CrcRecovery {
+    let sandbox = Sandbox::new();
+    let root = sandbox.populated();
+    let closed_path = root.join("00000001");
+    let active_path = root.join("00000002");
+    fs::write(&closed_path, closed).unwrap();
+    fs::write(&active_path, active).unwrap();
+    let builder = match policy {
+        ClosedSegmentCrc::Verify => builder(&root),
+        ClosedSegmentCrc::Skip => builder(&root).with_closed_segment_crc(policy),
+    };
+    let codec = DefaultBlockCodec::default();
+    let mut visitor = Visitor::default();
+    let mut streaming = RecordingStreaming::default();
+    // SAFETY: This sandbox is exclusive and neither visitor modifies the log.
+    let result = unsafe {
+        match entry {
+            RecoveryEntry::Buffered => builder.build(&codec, order, &mut visitor).await,
+            RecoveryEntry::Mmap => builder.build_mmap(&codec, order, &mut visitor).await,
+            RecoveryEntry::Streaming => builder.build_streaming(order, &mut streaming).await,
+        }
+    }
+    .map(drop)
+    .map_err(|error| error.classify_error_kind());
+    let blocks = if matches!(entry, RecoveryEntry::Streaming) {
+        streaming
+            .blocks
+            .into_iter()
+            .map(|(key, seq, _, _, payload)| (key, seq, payload))
+            .collect()
+    } else {
+        visitor
+            .records
+            .into_iter()
+            .zip(visitor.sequences)
+            .map(|((encoded, key, _, _), seq)| {
+                let payload = encoded[20..encoded.len() - 8].to_vec();
+                (key, seq, payload)
+            })
+            .collect()
+    };
+    CrcRecovery {
+        result,
+        blocks,
+        empties: streaming.empties,
+        closed: fs::read(closed_path).unwrap(),
+        active: fs::read(active_path).unwrap(),
+    }
+}
+
+pub async fn closed_segment_crc_across_recovery_entry_points() {
+    use ClosedSegmentCrc::{Skip, Verify};
+
+    let mut changed = block(2);
+    changed[20] = 99;
+    let damaged_closed = [block(1), changed.clone()].concat();
+    let mut invalid = changed.clone();
+    invalid[4] = 0;
+    let invalid_closed = [block(1), invalid.clone()].concat();
+    let clean_closed = [block(1), block(2)].concat();
+    for entry in [
+        RecoveryEntry::Buffered,
+        RecoveryEntry::Mmap,
+        RecoveryEntry::Streaming,
+    ] {
+        for order in orders() {
+            let strict = recover_crc_case(entry, order, Verify, &damaged_closed, &block(3)).await;
+            assert!(strict.result.is_err(), "{entry:?}");
+            assert!(strict.blocks.iter().all(|record| record.0 != "00000001"));
+            assert_eq!(strict.closed, damaged_closed);
+
+            let skipped = recover_crc_case(entry, order, Skip, &damaged_closed, &block(3)).await;
+            assert_eq!(skipped.result, Ok(()), "{entry:?}");
+            let mut expected = vec![
+                ("00000001".into(), 1, vec![1; 4]),
+                ("00000001".into(), 2, vec![99, 2, 2, 2]),
+                ("00000002".into(), 3, vec![3; 4]),
+            ];
+            if matches!(order, ReadOrder::Backward) {
+                expected.reverse();
+            }
+            assert_eq!(skipped.blocks, expected);
+            assert_eq!(skipped.closed, damaged_closed);
+            assert_eq!(skipped.active, block(3));
+
+            for policy in [Verify, Skip] {
+                let outcome =
+                    recover_crc_case(entry, order, policy, &invalid_closed, &block(3)).await;
+                assert!(outcome.result.is_err(), "{entry:?} {policy:?}");
+                assert!(outcome.blocks.iter().all(|record| record.0 != "00000001"));
+                assert_eq!(outcome.closed, invalid_closed);
+            }
+
+            for (damage, bad_block) in [("payload", &changed), ("structure", &invalid)] {
+                for trailing_block in [false, true] {
+                    let mut active = block(3);
+                    active.extend_from_slice(bad_block);
+                    if trailing_block {
+                        active.extend(block(4));
+                    }
+                    let strict =
+                        recover_crc_case(entry, order, Verify, &clean_closed, &active).await;
+                    let skipped =
+                        recover_crc_case(entry, order, Skip, &clean_closed, &active).await;
+                    assert_eq!(
+                        skipped, strict,
+                        "{entry:?}, {damage}, middle={trailing_block}"
+                    );
+                    if trailing_block {
+                        assert!(strict.result.is_err());
+                        assert_eq!(strict.active, active);
+                    } else {
+                        assert_eq!(strict.result, Ok(()));
+                        assert_eq!(strict.active, block(3));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn closed_segment_with_nested_v1_block_recovers_across_entry_points() {
+    let codec = DefaultBlockCodec::default();
+    let nested = codec.encode(99, 0, b"nested").unwrap();
+    let outer = codec.encode(2, 0, &nested).unwrap();
+    for (policy, corrupt_crc) in [
+        (ClosedSegmentCrc::Verify, false),
+        (ClosedSegmentCrc::Skip, false),
+        (ClosedSegmentCrc::Skip, true),
+    ] {
+        let mut last = outer.clone();
+        if corrupt_crc {
+            *last.last_mut().unwrap() ^= 1;
+        }
+        let closed = [block(1), last].concat();
+        let active = block(3);
+        for order in orders() {
+            let mut expected = vec![
+                ("00000001".into(), 1, vec![1; 4]),
+                ("00000001".into(), 2, nested.clone()),
+                ("00000002".into(), 3, vec![3; 4]),
+            ];
+            if matches!(order, ReadOrder::Backward) {
+                expected.reverse();
+            }
+            for entry in [
+                RecoveryEntry::Buffered,
+                RecoveryEntry::Mmap,
+                RecoveryEntry::Streaming,
+            ] {
+                let recovered = recover_crc_case(entry, order, policy, &closed, &active).await;
+                if matches!(entry, RecoveryEntry::Buffered) && policy == ClosedSegmentCrc::Verify {
+                    assert_eq!(recovered.result, Err(ErrorKind::Corrupted), "{order:?}");
+                    let expected_active = if matches!(order, ReadOrder::Backward) {
+                        &expected[..1]
+                    } else {
+                        &expected[..0]
+                    };
+                    assert_eq!(recovered.blocks, expected_active);
+                } else {
+                    assert_eq!(recovered.result, Ok(()), "{entry:?} {order:?} {policy:?}");
+                    assert_eq!(recovered.blocks, expected);
+                }
+                assert_eq!(recovered.closed, closed);
+                assert_eq!(recovered.active, active);
+            }
+        }
+    }
+}
+
+struct CustomCrcDecoder {
+    codec: DefaultBlockCodec,
+    expose_skip: bool,
+}
+
+impl BlockDecoder for CustomCrcDecoder {
+    type Block = Vec<u8>;
+
+    fn as_crc_skippable(&self) -> Option<&dyn CrcSkippableBlockDecoder<Block = Self::Block>> {
+        self.expose_skip.then_some(self)
+    }
+
+    fn decode_forward<'a>(&self, input: &'a [u8]) -> Result<DecodedBlock<'a>> {
+        custom_sequence(self.codec.decode_forward(input)?)
+    }
+
+    fn decode_backward<'a>(&self, input: &'a [u8]) -> Result<DecodedBlock<'a>> {
+        custom_sequence(self.codec.decode_backward(input)?)
+    }
+
+    fn find_last_complete(&self, input: &[u8]) -> Result<Option<usize>> {
+        self.codec.find_last_complete(input)
+    }
+}
+
+impl CrcSkippableBlockDecoder for CustomCrcDecoder {
+    fn decode_forward_without_crc<'a>(&self, input: &'a [u8]) -> Result<DecodedBlock<'a>> {
+        custom_sequence(self.codec.decode_forward_without_crc(input)?)
+    }
+
+    fn decode_backward_without_crc<'a>(&self, input: &'a [u8]) -> Result<DecodedBlock<'a>> {
+        custom_sequence(self.codec.decode_backward_without_crc(input)?)
+    }
+
+    fn find_last_complete_without_crc(&self, input: &[u8]) -> Result<Option<usize>> {
+        self.codec.find_last_complete_without_crc(input)
+    }
+}
+
+// An observable decoder-specific interpretation makes silent fallback to V1 fail this test.
+fn custom_sequence(block: DecodedBlock<'_>) -> Result<DecodedBlock<'_>> {
+    DecodedBlock::new(
+        block.encoded(),
+        block.payload(),
+        block.block_seq() + 100,
+        block.flags(),
+    )
+}
+
+pub async fn custom_crc_capability_controls_closed_recovery() {
+    for mmap in [false, true] {
+        for order in orders() {
+            let sandbox = Sandbox::new();
+            let root = sandbox.root();
+            let mut decoder = CustomCrcDecoder {
+                codec: DefaultBlockCodec::default(),
+                expose_skip: false,
+            };
+            let mut visitor = Visitor::default();
+            let configured = builder(&root).with_closed_segment_crc(ClosedSegmentCrc::Skip);
+            // SAFETY: This sandbox is exclusive and the visitor only records callbacks.
+            let result = unsafe {
+                if mmap {
+                    configured.build_mmap(&decoder, order, &mut visitor).await
+                } else {
+                    configured.build(&decoder, order, &mut visitor).await
+                }
+            };
+            error_kind(result, ErrorKind::Unsupported);
+            assert!(!root.exists());
+            assert!(visitor.records.is_empty());
+
+            let root = sandbox.populated();
+            let mut changed = block(2);
+            changed[20] = 99;
+            let closed = [block(1), changed].concat();
+            fs::write(root.join("00000001"), &closed).unwrap();
+            fs::write(root.join("00000002"), block(3)).unwrap();
+            decoder.expose_skip = true;
+            let configured = builder(&root).with_closed_segment_crc(ClosedSegmentCrc::Skip);
+            // SAFETY: This sandbox is exclusive and the visitor only records callbacks.
+            let result = unsafe {
+                if mmap {
+                    configured.build_mmap(&decoder, order, &mut visitor).await
+                } else {
+                    configured.build(&decoder, order, &mut visitor).await
+                }
+            };
+            drop(result.unwrap());
+            let mut expected = [101, 102, 103];
+            if matches!(order, ReadOrder::Backward) {
+                expected.reverse();
+            }
+            assert_eq!(visitor.sequences, expected);
+            assert_eq!(fs::read(root.join("00000001")).unwrap(), closed);
+        }
+    }
+}
+
+pub async fn streaming_empty_build_notifies_once_and_appends() {
+    for order in orders() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        let mut visitor = RecordingStreaming::default();
+        // SAFETY: The sandbox is private and no other handle touches it.
+        let built = unsafe { builder(&root).build_streaming(order, &mut visitor).await }
+            .expect("empty streaming build");
+        assert_eq!(visitor.empties, vec!["00000001".to_string()]);
+        assert!(visitor.blocks.is_empty());
+        assert!(built.recovered_closed.is_empty());
+        built
+            .storage
+            .append(block(1), AppendOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(root.join("00000001")).unwrap(), block(1));
+    }
+}
+
+pub async fn streaming_delivers_segments_and_blocks_in_order() {
+    for order in orders() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        fs::write(root.join("00000001"), [block(1), block(2)].concat()).unwrap();
+        fs::write(root.join("00000003"), [block(3), block(4)].concat()).unwrap();
+        let mut visitor = RecordingStreaming::default();
+        // SAFETY: The sandbox is private and the visitor only reads payload bytes.
+        let built = unsafe { builder(&root).build_streaming(order, &mut visitor).await }
+            .expect("streaming recovery");
+        let mut expected: Vec<(String, u64, bool, bool, Vec<u8>)> = vec![
+            ("00000001".into(), 1, true, false, vec![1; 4]),
+            ("00000001".into(), 2, false, true, vec![2; 4]),
+            ("00000003".into(), 3, true, false, vec![3; 4]),
+            ("00000003".into(), 4, false, true, vec![4; 4]),
+        ];
+        if order == ReadOrder::Backward {
+            expected.reverse();
+        }
+        assert_eq!(visitor.blocks, expected);
+        assert_eq!(built.recovered_closed.len(), 1);
+        assert_eq!(built.recovered_closed[0].structure_key(), "00000001");
+    }
+}
+
+pub async fn streaming_closed_corruption_delivers_no_block_of_that_segment() {
+    // 只取正序：倒序会先交付活动段并在停止后跳过未读关闭段，不会触发该段预检。
+    for order in [ReadOrder::Forward] {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        let closed = root.join("00000001");
+        let bytes = [block(1), damaged(2)].concat();
+        fs::write(&closed, &bytes).unwrap();
+        fs::write(root.join("00000003"), block(3)).unwrap();
+        let mut visitor = RecordingStreaming {
+            stop_after: Some(1),
+            ..RecordingStreaming::default()
+        };
+        // SAFETY: The sandbox is private and the visitor does not modify files.
+        let result = unsafe { builder(&root).build_streaming(order, &mut visitor).await };
+        error_kind(result, ErrorKind::Corrupted);
+        assert!(!visitor.blocks.iter().any(|record| record.0 == "00000001"));
+        assert_eq!(fs::read(&closed).unwrap(), bytes);
+    }
+}
+
+pub async fn streaming_repairs_active_tail_before_delivery() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.populated();
+    let active = root.join("00000001");
+    let valid = block(1);
+    fs::write(&active, [valid.clone(), b"junk tail".to_vec()].concat()).unwrap();
+    let repaired = Arc::new(AtomicU64::new(0));
+    struct ObserveRepair(Arc<AtomicU64>, PathBuf, u64);
+    impl StreamingLogVisitor for ObserveRepair {
+        type Pending = ();
+
+        async fn decode_block<'a, R>(
+            &'a mut self,
+            _context: BlockVisitContext<'a>,
+            _reader: &'a mut R,
+        ) -> Result<Self::Pending>
+        where
+            R: StreamingBlockReader + 'a,
+        {
+            Ok(())
+        }
+
+        async fn commit_block(&mut self, _pending: Self::Pending) -> Result<bool> {
+            // 回调发生时活动段必须已经修复并刷新。
+            let len = fs::metadata(&self.1).unwrap().len();
+            self.0.store(len, Ordering::Relaxed);
+            Ok(false)
+        }
+    }
+    let mut visitor = ObserveRepair(Arc::clone(&repaired), active.clone(), 0);
+    // SAFETY: The sandbox is private and only the backend touches the file.
+    unsafe {
+        builder(&root)
+            .build_streaming(ReadOrder::Forward, &mut visitor)
+            .await
+    }
+    .expect("active repair");
+    assert_eq!(repaired.load(Ordering::Relaxed), valid.len() as u64);
+    assert_eq!(fs::read(&active).unwrap(), valid);
+}
+
+pub async fn streaming_stop_skips_unread_closed_but_recovers_active() {
+    for order in orders() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        fs::write(root.join("00000001"), [block(1), block(2)].concat()).unwrap();
+        fs::write(root.join("00000003"), block(3)).unwrap();
+        let mut visitor = RecordingStreaming {
+            stop_after: Some(1),
+            ..RecordingStreaming::default()
+        };
+        // SAFETY: The sandbox is private and the visitor does not modify files.
+        let built = unsafe { builder(&root).build_streaming(order, &mut visitor).await }
+            .expect("streaming stop");
+        assert_eq!(visitor.blocks.len(), 1);
+        assert_eq!(built.recovered_closed.len(), 1);
+        built
+            .storage
+            .append(block(5), AppendOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(root.join("00000003")).unwrap(),
+            [block(3), block(5)].concat()
+        );
+    }
+}
+
+pub async fn streaming_callback_failures_do_not_commit_failed_block() {
+    let decode_sandbox = Sandbox::new();
+    let decode_root = decode_sandbox.populated();
+    fs::write(decode_root.join("00000001"), [block(1), block(2)].concat()).unwrap();
+    let mut visitor = RecordingStreaming {
+        fail_decode_seq: Some(2),
+        ..RecordingStreaming::default()
+    };
+    // SAFETY: The sandbox is private and the visitor does not modify files.
+    error_kind(
+        unsafe {
+            builder(&decode_root)
+                .build_streaming(ReadOrder::Forward, &mut visitor)
+                .await
+        },
+        ErrorKind::InvalidState,
+    );
+    assert_eq!(visitor.blocks.len(), 1);
+    assert_eq!(visitor.blocks[0].1, 1);
+
+    let commit_sandbox = Sandbox::new();
+    let commit_root = commit_sandbox.populated();
+    fs::write(commit_root.join("00000001"), [block(1), block(2)].concat()).unwrap();
+    let mut visitor = RecordingStreaming {
+        fail_commit_seq: Some(2),
+        ..RecordingStreaming::default()
+    };
+    // SAFETY: The sandbox is private and the visitor does not modify files.
+    error_kind(
+        unsafe {
+            builder(&commit_root)
+                .build_streaming(ReadOrder::Forward, &mut visitor)
+                .await
+        },
+        ErrorKind::InvalidInput,
+    );
+    assert_eq!(visitor.blocks.len(), 1);
+    assert_eq!(visitor.blocks[0].1, 1);
+}
+
+pub async fn streaming_matches_build_mmap_orders_for_same_input() {
+    for order in orders() {
+        let sandbox = Sandbox::new();
+        let root = sandbox.populated();
+        let active = root.join("00000001");
+        fs::write(&active, [block(7), block(9)].concat()).unwrap();
+        let mut visitor = RecordingStreaming::default();
+        // SAFETY: The sandbox is private and the visitor only reads payload bytes.
+        unsafe { builder(&root).build_streaming(order, &mut visitor).await }
+            .expect("streaming recovery");
+        let sequences: Vec<u64> = visitor.blocks.iter().map(|record| record.1).collect();
+        match order {
+            ReadOrder::Forward => assert_eq!(sequences, vec![7, 9]),
+            ReadOrder::Backward => assert_eq!(sequences, vec![9, 7]),
+        }
+        assert!(
+            visitor
+                .blocks
+                .iter()
+                .all(|record| record.4 == vec![record.1 as u8; 4])
+        );
+    }
+}
+
 pub async fn active_retained_prefix_corruption_fails() {
     for order in orders() {
         for bytes in [

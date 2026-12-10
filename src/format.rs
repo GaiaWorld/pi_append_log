@@ -57,14 +57,18 @@ pub struct DefaultBlockCodec {
 }
 
 impl DefaultBlockCodec {
+    /// # 用途
+    ///
     /// 使用调用方指定的最大 Payload 字节数创建默认 V1 codec 配置。
     ///
     /// max_payload_len 允许任意 usize；构造不校验或分配 Payload。
     /// 实际 Payload 同时受配置上限与 V1 的 u32 BodyLen 可表示范围约束。
     pub fn new(max_payload_len: usize) -> Self {
-        Self { max_payload_len }
+        Self::new_inner(max_payload_len)
     }
 
+    /// # 用途
+    ///
     /// 返回调用方配置的最大 Payload 字节数。
     pub fn max_payload_len(&self) -> usize {
         self.max_payload_len
@@ -72,6 +76,8 @@ impl DefaultBlockCodec {
 }
 
 impl Default for DefaultBlockCodec {
+    /// # 用途
+    ///
     /// 创建不额外限制 Payload 大小的 V1 codec。
     fn default() -> Self {
         Self::new(DEFAULT_MAX_PAYLOAD_LEN)
@@ -81,6 +87,8 @@ impl Default for DefaultBlockCodec {
 impl BlockEncoder for DefaultBlockCodec {
     type Block = Vec<u8>;
 
+    /// # 用途
+    ///
     /// block_seq 必须非零，flags 必须为零，payload 不超过配置与 V1 u32 上限。
     /// 返回包含双长度和 CRC32 的完整拥有型块；非法参数返回 InvalidInput，无外部副作用。
     /// 无法为完整块预留缓冲区时返回 ResourceExhausted。
@@ -88,28 +96,41 @@ impl BlockEncoder for DefaultBlockCodec {
     fn encode(&self, block_seq: u64, flags: u16, payload: &[u8]) -> pi_result::Result<Self::Block> {
         // 设计已确认（不表示实现已验证）：校验序号/Flags/长度 → 计算可表示长度；
         // 按 V1 小端字段顺序写入双长度与 payload → 计算末尾 CRC32 → 返回完整块。
-        format_inner::encode(self, block_seq, flags, payload)
+        self.encode_inner(block_seq, flags, payload)
     }
 }
 
 impl BlockDecoder for DefaultBlockCodec {
     type Block = Vec<u8>;
 
+    /// # 用途
+    ///
+    /// 返回当前 V1 codec 的跳过 CRC 能力，保留本实例的配置上限。
+    fn as_crc_skippable(&self) -> Option<&dyn CrcSkippableBlockDecoder<Block = Self::Block>> {
+        Some(self)
+    }
+
+    /// # 用途
+    ///
     /// input 可包含多个块；严格解析起点的一个块，返回借用 input 的视图。
     /// 短输入、非法长度或字段/CRC 错误返回 InvalidData，不跳过损坏。
     /// 按本模块“默认 V1 字节契约”校验字段、双长度和 CRC 覆盖范围。
     fn decode_forward<'a>(&self, input: &'a [u8]) -> pi_result::Result<DecodedBlock<'a>> {
         // 设计已确认（不表示实现已验证）：从前置长度确定候选范围 → 严格校验完整 envelope。
-        format_inner::decode_forward(self, input)
+        self.decode_forward_inner(input)
     }
 
+    /// # 用途
+    ///
     /// input 必须以完整候选块结尾，可包含更早字节；返回借用 input 尾块的视图。
     /// 短输入、非法长度或字段/CRC 错误返回 InvalidData；校验主体同 decode_forward，
     /// 字段布局、长度公式与 CRC 范围统一见本模块“默认 V1 字节契约”。
     fn decode_backward<'a>(&self, input: &'a [u8]) -> pi_result::Result<DecodedBlock<'a>> {
-        format_inner::decode_backward(self, input)
+        self.decode_backward_inner(input)
     }
 
+    /// # 用途
+    ///
     /// input 可有半写或垃圾尾部；返回最近通过完整校验候选的结束字节偏移，没有候选返回 None。
     /// 只探测候选，不证明之前连续块链有效；调用方仍须严格校验保留前缀。不修改 input。
     /// 候选完整性按本模块“默认 V1 字节契约”严格校验。
@@ -117,7 +138,7 @@ impl BlockDecoder for DefaultBlockCodec {
         // 设计已确认（不表示实现已验证）：从后向前寻找 Magic；
         // 对可表示且位于输入内的候选执行完整严格解码，返回首个成功候选尾界；
         // 失败候选继续向前搜索，不能以该结果替代中间损坏检查。
-        format_inner::find_last_complete(input)
+        Self::find_last_complete_inner(input)
     }
 }
 
@@ -153,14 +174,63 @@ pub trait BlockDecoder: Send + Sync {
 
     /// 在可能带有半写或垃圾尾部的输入中寻找最近完整 block 的结束偏移。
     ///
-    /// 此方法只用于活动结构的尾部恢复。它可以跳过文件尾部连续的半写或垃圾字节，
-    /// 但不能把中间损坏静默视为正常数据。没有任何完整 block 时返回 Ok(None)。
+    /// 尾界探测也可用于关闭段，例如普通文件 build 会要求候选尾界与非空关闭段长度一致。
+    /// 只有活动段可舍弃尾界之后连续的半写或垃圾字节；调用方仍须严格校验保留前缀，
+    /// 不能把中间损坏视为正常数据。没有任何完整 block 时返回 Ok(None)。
     /// 不得因调用方配置的大小上限跳过格式有效的块；保留前缀由调用方严格解码。
     fn find_last_complete(&self, input: &[u8]) -> pi_result::Result<Option<usize>>;
+
+    /// # 用途
+    ///
+    /// 返回本 decoder 的跳过 CRC 能力视图；默认 None 表示不支持。
+    /// 实现 CrcSkippableBlockDecoder 的类型应覆写为 `Some(self)`，使能力视图指向自身。
+    /// 文件后端只在关闭段策略为 ClosedSegmentCrc::Skip 时请求该能力；返回 None 时在
+    /// 文件 I/O 和回调之前报 Unsupported。
+    fn as_crc_skippable(&self) -> Option<&dyn CrcSkippableBlockDecoder<Block = Self::Block>> {
+        None
+    }
+}
+
+/// 可在关闭段跳过本格式 CRC 比较的 [`BlockDecoder`] 扩展能力。
+///
+/// 实现类型的严格解码入口保持原契约；本 trait 的三个入口只省略 CRC 比较，仍拒绝
+/// 结构、Magic、版本、Flags、长度、序号和块边界错误。调用方通过
+/// [`BlockDecoder::as_crc_skippable`] 取得本能力，并仅在显式选择
+/// `ClosedSegmentCrc::Skip` 时使用。
+///
+/// 未实现本 trait 的 decoder 请求 Skip 时返回 Unsupported，不执行文件 I/O 或回调。
+/// 本 trait 返回的 [`DecodedBlock`] 只保证结构校验，不保证 CRC 与内容一致；调用方
+/// 须按 Skip 语义把 payload 视为可能损坏。
+pub trait CrcSkippableBlockDecoder: BlockDecoder {
+    /// # 用途
+    ///
+    /// 与 [`BlockDecoder::decode_forward`] 相同，但省略本格式的 CRC 比较。
+    /// 返回视图的结构保证同严格解码；encoded 的内容与 CRC 字段可能不一致。
+    fn decode_forward_without_crc<'a>(
+        &self,
+        input: &'a [u8],
+    ) -> pi_result::Result<DecodedBlock<'a>>;
+
+    /// # 用途
+    ///
+    /// 与 [`BlockDecoder::decode_backward`] 相同，但省略本格式的 CRC 比较。
+    /// 返回视图的结构保证同严格反向解码；encoded 的内容与 CRC 字段可能不一致。
+    fn decode_backward_without_crc<'a>(
+        &self,
+        input: &'a [u8],
+    ) -> pi_result::Result<DecodedBlock<'a>>;
+
+    /// # 用途
+    ///
+    /// 与 [`BlockDecoder::find_last_complete`] 相同，但省略本格式的 CRC 比较。
+    /// 只在结构完整且块边界对齐时返回候选尾界；不证明此前连续块链有效，调用方仍须
+    /// 严格校验保留前缀。
+    fn find_last_complete_without_crc(&self, input: &[u8]) -> pi_result::Result<Option<usize>>;
 }
 
 /// 借用输入字节的解码 block 视图；具体格式与校验由产生它的 decoder 负责。
 /// encoded 非空、payload 借用 encoded 内的子切片、block_seq 非零；不限定 V1 格式。
+/// 完整性级别由产生它的解码入口决定：严格解码含 CRC 校验；跳过 CRC 能力入口只保证结构。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DecodedBlock<'a> {
     /// decoder 已按自身格式验证的完整非空 block 字节。
@@ -174,42 +244,55 @@ pub struct DecodedBlock<'a> {
 }
 
 impl<'a> DecodedBlock<'a> {
+    /// # 用途
+    ///
     /// 为外部 BlockDecoder 创建借用视图，不复制字节、不执行 I/O。
-    /// encoded 是 decoder 已完成格式及完整性（如该格式的 CRC）校验的完整块；不得为空。
+    /// encoded 是 decoder 已按自身入口完成校验的完整块；不得为空。完整性级别由调用方
+    /// 的解码入口负责：严格解码须已验证 CRC，跳过 CRC 能力入口只保证结构。
     /// payload 必须是 encoded 的实际子切片，而非仅内容相等的其他缓冲；允许空子切片，
     /// 但其起点须位于 encoded 起点到结束位置（含结束位置）之间。
     /// block_seq 必须非零；flags 原样保留，其合法性由 decoder 按自身格式校验。
     /// 返回共享输入生命周期的视图；encoded 为空、payload 不属于 encoded 或序号为零
-    /// 返回 InvalidInput，无副作用。不解析格式、不强加 V1 字段或 CRC 规则。
+    /// 返回 InvalidInput，无副作用。本构造不解析格式、不计算 CRC，也不强加 V1 字段规则。
     pub fn new(
         encoded: &'a [u8],
         payload: &'a [u8],
         block_seq: u64,
         flags: u16,
     ) -> pi_result::Result<Self> {
-        format_inner::new_decoded_block(encoded, payload, block_seq, flags)
+        Self::new_inner(encoded, payload, block_seq, flags)
     }
 
+    /// # 用途
+    ///
     /// 返回 decoder 提供的完整已编码 block，不限定具体 envelope 格式。
     pub fn encoded(&self) -> &'a [u8] {
         self.encoded
     }
 
+    /// # 用途
+    ///
     /// 返回完整 block 中的原始 Payload 字节。
     pub fn payload(&self) -> &'a [u8] {
         self.payload
     }
 
+    /// # 用途
+    ///
     /// 返回当前 block 的非零逻辑序号。
     pub fn block_seq(&self) -> u64 {
         self.block_seq
     }
 
+    /// # 用途
+    ///
     /// 返回当前 block 的格式 Flags。
     pub fn flags(&self) -> u16 {
         self.flags
     }
 
+    /// # 用途
+    ///
     /// 返回完整已编码 block 的字节长度。
     pub fn encoded_len(&self) -> usize {
         self.encoded.len()

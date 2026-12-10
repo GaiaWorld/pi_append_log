@@ -4,7 +4,7 @@
 
 - **Payload**：业务内容；本库不解释 GKV、索引或 manifest 数据。
 - **block / envelope**：一次追加的完整编码单位；V1 包含双 BodyLen、Magic、Version、Flags、BlockSeq、Payload 与 CRC32。字段和校验契约以 src/format.rs 为准。
-- **BlockSeq**：非零逻辑块序号，由上层分配；成功追加顺序应严格递增但允许空洞。现有 codec 只校验非零，文件日志不分配或验证跨块单调性。
+- **BlockSeq**：非零逻辑块序号，由上层分配，恢复时通过 BlockVisitContext 交付；成功追加顺序应严格递增但允许空洞。现有 codec 只校验非零，文件日志不分配或验证跨块单调性。
 - **StructureId**：物理结构身份，与 BlockSeq 无关；文件后端使用非零 u64，运行期 active 必须可表示为正 i64。默认文件布局固定八位，ID 范围为 1..=99_999_999；自定义 Layout 与稳定 key 不受八位文件名限制。
 - **structure_key**：文件后端至少八位十进制 ID；宽 ID 不截断，不包含 root、owner 或归档修饰。跨日志关联使用调用方持久维护的 (log_identity, key)。key 不是归档授权。
 

@@ -8,6 +8,12 @@
 
 概念见 [concepts.md](design/append-log/concepts.md)，范围、设计取舍与源码入口见 [design.md](design/append-log/design.md)。具体接口契约与主流程位于源码壳。0.5.0 增加正反向零拷贝扫描、显式归档修饰和通用解码视图构造，并完善默认八位 ID 的边界检查。验证覆盖与限制见设计文档。
 
+## 0.6.0 更新说明
+
+- 恢复回调的 `BlockVisitContext` 新增 `block_seq: u64`，表示 envelope 中的非零块序号。只读取字段的 visitor 无需修改；手工构造该结构时须填写序号，穷尽解构时须接收新字段或使用 `..`。
+- 新增独立的流式恢复 trait。调用 `build_streaming` ，由调用方保证独占。后端验证 envelope，业务方异步拉取块内字节，在块验证通过后提交结果。文件后端已提供默认 V1 的只读 mmap 流式恢复。
+- 新增独立的可选的crc验证。
+
 ## 0.5.3 更新说明
 
 - 文件独占的部署可显式使用 `unsafe FileAppendLogBuilder::build_mmap()`，无需将整段复制到堆上。原有安全 `build()` 不变。

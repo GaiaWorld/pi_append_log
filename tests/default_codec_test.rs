@@ -77,3 +77,31 @@ fn tail_recovery_returns_the_last_complete_block_boundary() {
 fn tail_recovery_does_not_treat_payload_magic_as_a_block_start() {
     default_codec_test_inner::tail_recovery_does_not_treat_payload_magic_as_a_block_start();
 }
+
+/// 契约：CRC-01 / CrcSkippableBlockDecoder
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+/// 跳过 CRC 时可读取损坏的 payload，但仍拒绝非法 V1 结构。
+#[test]
+fn v1_skip_ignores_crc_but_still_validates_structure() {
+    default_codec_test_inner::v1_skip_ignores_crc_but_still_validates_structure();
+}
+
+/// 契约：CRC-01 / Skip 尾界必须位于外层块边界。
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+#[test]
+fn skip_tail_ignores_v1_block_inside_payload() {
+    default_codec_test_inner::skip_tail_ignores_v1_block_inside_payload();
+}
+
+/// 契约：CRC-01 / 较早的重叠候选不能掩盖更靠后的有效尾界。
+/// @api:src/format.rs
+/// @impl:src/format_inner.rs
+/// @kind: contract
+#[test]
+fn skip_tail_prefers_later_end_of_overlapping_candidate() {
+    default_codec_test_inner::skip_tail_prefers_later_end_of_overlapping_candidate();
+}

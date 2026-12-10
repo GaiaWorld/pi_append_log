@@ -1,5 +1,10 @@
 //! 与存储介质无关的追加日志接口和共享公共类型。
 
+#[path = "storage_inner.rs"]
+mod storage_inner;
+
+use core::future::Future;
+
 use crate::format::BlockDecoder;
 
 /// 控制单次追加操作的选项。
@@ -18,8 +23,11 @@ pub struct AppendOptions {
 }
 
 impl Default for AppendOptions {
+    /// # 用途
+    ///
+    /// 默认要求跨越持久化屏障后才确认追加成功。
     fn default() -> Self {
-        Self { durable: true }
+        Self::default_inner()
     }
 }
 
@@ -34,8 +42,8 @@ pub enum ReadOrder {
 
 /// 追加日志初始化期间接收历史数据块的访问器。
 ///
-/// 历史读取仅允许发生在 `AppendLogBuilder::build` 中；运行期 `AppendLog` 不提供读取
-/// 操作。
+/// 本访问器用于 `AppendLogBuilder::build`；流式历史恢复使用 `StreamingLogVisitor`。
+/// 运行期 `AppendLog` 不提供读取操作。
 pub trait AppendLogVisitor {
     /// 访问一个已提交的历史数据块及其物理结构边界上下文。
     ///
@@ -70,6 +78,9 @@ pub struct BlockVisitContext<'a> {
     /// 借用只保证在本次 visit 调用期间有效；长期保存时必须复制。跨日志使用
     /// `(log_identity, key)` 区分；字符串不提供归档授权。
     pub structure_key: &'a str,
+
+    /// 日志 envelope 中的非零块序号；不是物理偏移，也不保证跨块递增。
+    pub block_seq: u64,
 
     /// 当前数据块是否是所属物理结构中的第一个数据块。
     ///
@@ -108,6 +119,8 @@ pub trait Layout: Send + Sync {
     /// 返回指定身份的标准归档名称；structure_id 的合法性前提同 segment_name。
     fn archive_name(&self, structure_id: &Self::StructureId) -> Self::Name;
 
+    /// # 用途
+    ///
     /// 根据 structure_id 和可选 prefix/suffix 生成归档目标。
     /// 两者为 None 时必须与 archive_name 一致；显式空字符串不等同于 None。
     /// prefix 是自带分隔符的字面前缀，suffix 是自带扩展名的字面后缀；不自动补任何字符。
@@ -125,13 +138,7 @@ pub trait Layout: Send + Sync {
         prefix: Option<&str>,
         suffix: Option<&str>,
     ) -> pi_result::Result<Self::Name> {
-        if prefix.is_none() && suffix.is_none() {
-            Ok(self.archive_name(structure_id))
-        } else {
-            Err(pi_result::error_stack::Report::new(
-                pi_result::ErrorKind::Unsupported,
-            ))
-        }
+        storage_inner::default_archive_name(self, structure_id, prefix, suffix)
     }
 
     /// 尝试从 segment 资源名称解析稳定身份。
@@ -286,4 +293,117 @@ pub trait AppendLogBuilder: Send {
     where
         D: BlockDecoder + Send + Sync,
         V: AppendLogVisitor + Send;
+}
+
+/// 当前日志块内的业务字节流，不包含日志 envelope。
+/// 每个 reader 只读一个块，且块内始终从首字节向末尾读取。
+pub trait StreamingBlockReader: Send {
+    /// # 用途
+    ///
+    /// 将当前块的后续业务字节读入 buf，成功时返回并推进实际读取字节数。
+    /// 允许短读；Ok(n) 保证 n 不超过 buf.len()，只交付 buf[..n]。
+    /// buf 非空且返回零表示已到逻辑块尾，不表示完整性验证通过；底层提前 EOF 是错误。
+    /// buf 为空时返回零，不执行 I/O 或推进。分片不保证与写入分片对齐。
+    ///
+    /// 首次读取错误终止当前块。已开始但未完成的读取被取消也终止当前块；取消后缓冲区
+    /// 内容和读进度不保证，禁止重试。后端须保留终止状态，即使 visitor 隐去错误或
+    /// 取消并返回成功，也必须使 build 失败，不得提交当前块。
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> impl Future<Output = pi_result::Result<usize>> + Send + 'a;
+}
+
+/// 流式历史访问器：异步解码业务字节，在框架确认块完整后提交解码结果。
+/// 每块先调用 decode_block，只有验证通过才调用 commit_block；回调不并发执行。
+pub trait StreamingLogVisitor: Send {
+    /// 尚未通过该块完整性验证的业务结果；验证或读取失败时由框架丢弃。
+    type Pending: Send;
+
+    /// # 用途
+    ///
+    /// 使用 reader 按业务格式选择读取长度；context 提供块序号和物理位置。
+    /// reader 和 context 仅在本次回调期间借用，块内顺序不随遍历方向改变。
+    /// visitor 不得在此阶段发布当前块的业务结果；可生成验证失败时能丢弃的临时结果，
+    /// 并在框架验证通过后由 commit_block 发布。允许提前结束读取；只有框架已对
+    /// 同一份保持稳定的块字节完成完整性验证时，才可跳过读取余量与重复校验；否则
+    /// 必须读完余量并验证通过后才可提交。读取失败或在途读取被取消仍禁止提交，
+    /// 即使该块已经预检通过。回调失败中止恢复，不提交当前块。
+    fn decode_block<'a, R>(
+        &'a mut self,
+        context: BlockVisitContext<'a>,
+        reader: &'a mut R,
+    ) -> impl Future<Output = pi_result::Result<Self::Pending>> + Send + 'a
+    where
+        R: StreamingBlockReader + 'a;
+
+    /// # 用途
+    ///
+    /// 消耗已通过块验证的 pending，允许发布业务结果。
+    /// 返回 true 表示在块间停止后续交付，false 表示继续。
+    /// 错误或取消可能已发布部分结果；恢复不返回 storage，也不回滚任何已发布结果。
+    fn commit_block(
+        &mut self,
+        pending: Self::Pending,
+    ) -> impl Future<Output = pi_result::Result<bool>> + Send + '_;
+
+    /// # 用途
+    ///
+    /// 通知恢复后的活动段没有完整块；structure_key 仅在本次回调期间借用。
+    /// 关闭段不通知。默认继续；返回 true 停止后续交付，错误中止恢复。
+    fn visit_empty_active<'a>(
+        &'a mut self,
+        _structure_key: &'a str,
+    ) -> impl Future<Output = pi_result::Result<bool>> + Send + 'a {
+        storage_inner::continue_empty_active()
+    }
+}
+
+/// 支持异步流式恢复的一次性 Builder，独立于连续切片恢复接口。
+/// 后端按其支持或配置的日志格式处理 envelope；不要求实现 AppendLogBuilder。
+pub trait StreamingAppendLogBuilder: Send {
+    /// 恢复成功后可继续追加的存储实例类型。
+    type Storage: AppendLog;
+
+    /// # 用途
+    ///
+    /// 消耗 self 完成必要恢复，并按 order 串行驱动 visitor。
+    /// order 决定段与块的顺序，块内业务字节始终正序；归档段不参与恢复。
+    /// 后端不得依赖整段或整块大小的堆缓冲，也不得为倒序保存全量块位置。
+    ///
+    /// 预检、修复和交付基于同一份稳定数据；修复只允许移除已确认的坏尾。
+    /// 倒序需要能逆向定位块，再按正序读取块内字节。无法满足请求的能力时返回 Unsupported，
+    /// 不得静默改成正序或整段缓冲。不要求检测或处理违反独占约定的旁路替换。
+    ///
+    /// 每个开始读取的关闭段须在该段首个回调前整段校验；该段损坏时不得回调其中任何块。
+    /// 活动段须先验证将保留的连续前缀，再执行必要修复及持久化，随后才允许回调。
+    /// 只有格式判定为连续坏尾（如半写、垃圾或损坏末块）才可舍弃；I/O 失败、超出配置或
+    /// 资源预算及保留前缀损坏均须报错，不得据此截断。
+    /// 未发现任何未归档段时，须先初始化并持久化同一逻辑日志的空活动段；
+    /// 其 key 采用该后端的稳定结构 key，后续追加接续该活动段。
+    /// 新建为空、原先为空或修复后为空的活动段，均在其遍历位置调用一次
+    /// `StreamingLogVisitor::visit_empty_active`；倒序时先于关闭段。
+    /// 停止交付后跳过未读关闭段，但仍须恢复活动段，不再回调 visitor。
+    ///
+    /// 读取、格式校验或回调失败时返回错误；取消不返回 storage。
+    /// 失败或取消不回滚已完成的修复或已发布的业务结果。
+    /// 成功返回接续本次恢复日志的可追加 storage，以及所有已发现的未归档关闭段句柄，
+    /// 包含被跳过的段。
+    ///
+    /// # Safety
+    ///
+    /// 调用方须从调用开始独占同一逻辑日志，排除其他 owner、进程、旁路句柄和路径别名
+    /// 对恢复所依赖的底层对象的修改、截断或替换。visitor 也不得绕过后端修改这些对象。
+    /// 失败或取消后须维持独占，直至所有底层操作、映射及其清理结束。调用方须通过
+    /// 外部独占协议控制移交；丢弃 Future 不代表清理完成，也不授权移交。
+    /// 成功返回后，使用 storage 期间仍须独占该逻辑日志，以保证追加一致性。
+    /// 实现方可依赖这些前提使用只读映射，不得给泛型调用方增加未在此声明的安全前提。
+    fn build_streaming<'a, V>(
+        self,
+        order: ReadOrder,
+        visitor: &'a mut V,
+    ) -> impl Future<Output = pi_result::Result<BuildResult<Self::Storage>>> + Send + 'a
+    where
+        Self: Sized + 'a,
+        V: StreamingLogVisitor + 'a;
 }

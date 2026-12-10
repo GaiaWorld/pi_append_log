@@ -4,6 +4,111 @@ use pi_append_log::format::{
 };
 use pi_result::{ClassifyErrorKind, ErrorKind};
 
+pub fn v1_skip_ignores_crc_but_still_validates_structure() {
+    let codec = DefaultBlockCodec::new(3);
+    let mut changed = codec.encode(7, 0, b"abc").unwrap();
+    changed[20] = b'x';
+    assert!(codec.decode_forward(&changed).is_err());
+    assert!(codec.decode_backward(&changed).is_err());
+    assert_eq!(codec.find_last_complete(&changed).unwrap(), None);
+    let capability = codec.as_crc_skippable().expect("V1 exposes CRC skipping");
+    let forward = capability.decode_forward_without_crc(&changed).unwrap();
+    let backward = capability.decode_backward_without_crc(&changed).unwrap();
+    assert_eq!(forward.payload(), b"xbc");
+    assert_eq!(backward.payload(), b"xbc");
+    let boundary = capability.find_last_complete_without_crc(&changed).unwrap();
+    assert_eq!(boundary, Some(changed.len()));
+
+    for (offset, value) in [(0, 0), (4, 0), (8, 0), (10, 1), (12, 0), (23, 0)] {
+        let mut invalid = changed.clone();
+        invalid[offset] = value;
+        assert!(capability.decode_forward_without_crc(&invalid).is_err());
+        assert!(capability.decode_backward_without_crc(&invalid).is_err());
+        let boundary = capability.find_last_complete_without_crc(&invalid).unwrap();
+        assert_eq!(boundary, None);
+    }
+    let truncated = &changed[..changed.len() - 1];
+    assert!(capability.decode_forward_without_crc(truncated).is_err());
+    assert!(capability.decode_backward_without_crc(truncated).is_err());
+    let boundary = capability
+        .find_last_complete_without_crc(truncated)
+        .unwrap();
+    assert_eq!(boundary, None);
+
+    let capped_codec = DefaultBlockCodec::new(2);
+    let capped = capped_codec.as_crc_skippable().unwrap();
+    assert!(capped.decode_forward_without_crc(&changed).is_err());
+    assert!(capped.decode_backward_without_crc(&changed).is_err());
+    let boundary = capped.find_last_complete_without_crc(&changed).unwrap();
+    assert_eq!(boundary, Some(changed.len()));
+}
+
+pub fn skip_tail_ignores_v1_block_inside_payload() {
+    let codec = DefaultBlockCodec::default();
+    let nested = codec.encode(3, 0, b"nested").unwrap();
+    let mut outer = codec.encode(2, 0, &nested).unwrap();
+    *outer.last_mut().unwrap() ^= 1;
+    let stream = [codec.encode(1, 0, b"first").unwrap(), outer].concat();
+    let mut with_tail = stream.clone();
+    with_tail.extend_from_slice(&codec.encode(4, 0, b"torn").unwrap()[..24]);
+
+    let capped = DefaultBlockCodec::new(1);
+    let skip = capped.as_crc_skippable().unwrap();
+    for input in [&stream, &with_tail] {
+        assert_eq!(
+            skip.find_last_complete_without_crc(input).unwrap(),
+            Some(stream.len())
+        );
+    }
+
+    let mut invalid = codec.encode(5, 0, b"broken").unwrap();
+    invalid[4] = 0;
+    let mut later = codec.encode(6, 0, &nested).unwrap();
+    *later.last_mut().unwrap() ^= 1;
+    let mut with_gap = [stream, invalid, later].concat();
+    let expected_end = with_gap.len();
+    with_gap.extend_from_slice(b"torn tail");
+    assert_eq!(
+        skip.find_last_complete_without_crc(&with_gap).unwrap(),
+        Some(expected_end)
+    );
+}
+
+pub fn skip_tail_prefers_later_end_of_overlapping_candidate() {
+    let codec = DefaultBlockCodec::default();
+    let skip = codec.as_crc_skippable().unwrap();
+    let mut broken = codec.encode(1, 0, b"broken").unwrap();
+    broken[4] = 0;
+
+    // 假候选只有自己的头；它借用真实块 payload 的前八字节作为尾部。
+    let mut fake_header = codec.encode(2, 0, &[0; 20]).unwrap();
+    fake_header.truncate(20);
+    let mut payload = 36_u32.to_le_bytes().to_vec();
+    payload.extend_from_slice(&[0; 4]);
+    payload.extend_from_slice(b"real payload");
+    let real = codec.encode(3, 0, &payload).unwrap();
+    let real_start = broken.len() + fake_header.len();
+    let fake_start = broken.len();
+    let input = [broken, fake_header, real].concat();
+
+    let fake = skip
+        .decode_forward_without_crc(&input[fake_start..])
+        .unwrap();
+    assert_eq!(fake_start + fake.encoded_len(), real_start + 28);
+    let decoded = codec.decode_forward(&input[real_start..]).unwrap();
+    assert_eq!(decoded.payload(), payload);
+
+    let expected_end = input.len();
+    let mut with_tail = input.clone();
+    with_tail.extend_from_slice(b"torn tail");
+    for bytes in [&input, &with_tail] {
+        assert_eq!(
+            skip.find_last_complete_without_crc(bytes).unwrap(),
+            Some(expected_end)
+        );
+    }
+}
+
 // 使用独立实现计算 CRC32，用于验证生产 codec 的覆盖范围和结果，而不是复用被测代码。
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
