@@ -4,9 +4,11 @@
 
 文件后端基于 `pi_async_fs`，公共错误使用 `pi_result`。文件后端采用单 owner：同一物理 root 的多任务必须共享同一个 `Arc<FileAppendLog<L>>`，而不是重复 build。调用方负责排除同 root 的其他 owner、其他进程、旁路 I/O 和 locator 别名；库不检测或拒绝重复 build。`append` 接受任意 `DetachableWriteBuffer`，`append_stream` 支持把异步 chunk 流作为一个连续逻辑 block 写入。首次底层 append 后的错误或取消只使当前 owner 进入 `InvalidState`，保留已写前缀；后续操作需 drop 当前 owner 并按恢复规则重新 build。测试使用 Tokio，库本身不绑定具体异步运行时。
 
-本库只发出 `tracing` 事件；应用可通过 `pi_append_log::observability::init_observability` 初始化 `pi_logger` 日志 subscriber。
-
 概念见 [concepts.md](design/append-log/concepts.md)，范围、设计取舍与源码入口见 [design.md](design/append-log/design.md)。具体接口契约与主流程位于源码壳。0.5.0 增加正反向零拷贝扫描、显式归档修饰和通用解码视图构造，并完善默认八位 ID 的边界检查。验证覆盖与限制见设计文档。
+
+## 0.7.0 更新说明
+
+- 移除了 `pi_logger` 依赖及 `pi_append_log::observability` 重导出。使用该入口的应用需在 `Cargo.toml` 中直接添加 `pi_logger = "0.11"`，并将导入路径改为 `pi_logger::observability`。
 
 ## 0.6.0 更新说明
 
